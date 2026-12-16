@@ -80,6 +80,17 @@ package semantage_fe_pkg;
     PF_TIER_L2_ONLY     = 2'd3  // Hops 4..8 & Fork Secondary (L2I only)
   } pf_tier_e;
 
+  // 2-Taken Macro-Block RAS Operation Encoding (RET-Sealed 3.0 GHz Policy)
+  //   - RET and Coroutine Swap always seal the macro-block (max 1 Push or 1 Pop/cycle)
+  //   - Intra-block CALL->RET folds into RAS_OP_CALL_RET_FOLD (static ret_pc in FTB)
+  typedef enum logic [2:0] {
+    RAS_OP_NONE          = 3'd0,
+    RAS_OP_PUSH          = 3'd1,
+    RAS_OP_POP           = 3'd2,
+    RAS_OP_SWAP          = 3'd3,
+    RAS_OP_CALL_RET_FOLD = 3'd4
+  } ras_op_e;
+
   // ---------------------------------------------------------------------------
   // FTB Per-Exit-Path Slot (Keyed by 4-bit dir_mask)
   // ---------------------------------------------------------------------------
@@ -88,6 +99,8 @@ package semantage_fe_pkg;
     logic [3:0]  dir_mask;
     logic        is_ret;
     logic        is_ind;
+    logic        is_call_ret_fold; // Intra-block CALL->RET: use static next_pc, skip RAS bypass
+    ras_op_e     ras_op;           // Speculative S1/S2 NOS RAS op for this exit path
     logic [63:0] next_pc;
   } ftb_exit_slot_t;
 
@@ -102,6 +115,8 @@ package semantage_fe_pkg;
     logic [3:0]  dir_mask;
     logic        is_ret;
     logic        is_ind;
+    logic        is_call_ret_fold;
+    ras_op_e     ras_op;
     logic [63:0] next_pc;
   } uftb_resp_t;
 
@@ -117,6 +132,8 @@ package semantage_fe_pkg;
     logic [3:0]             dir_mask;
     logic                   is_ret;
     logic                   is_ind;
+    logic                   is_call_ret_fold;
+    ras_op_e                ras_op;
     logic [63:0]            next_pc;
     logic [63:0]            ras_pred_pc;
     logic                   ittg_hit;
@@ -177,8 +194,13 @@ package semantage_fe_pkg;
     logic [3:0]            actual_dir_mask;
     logic [1:0]            first_bad_slot;  // 0..3: if >0, triggers Partial Rollback
     logic                  bad_slot_valid;  // 1 if direction mismatch in cond slot
+    logic                  has_call;        // Block executed a CALL (updates Arch-RAS)
     logic                  ends_ret;
     logic                  ends_ind;
+    logic                  is_call_ret_fold;// Intra-block CALL->RET folded static return
+    logic                  preserved_has_call;      // Partial Rollback: preserved prefix has CALL
+    logic [63:0]           preserved_call_br_pc;    // Preserved CALL PC for NOS/CRCU replay
+    logic [63:0]           preserved_call_ret_pc;   // Preserved CALL return PC for NOS replay
     fe_exit_type_e         exit_type;
     logic [63:0]           actual_next_pc;  // Redirect PC on mispredict
     logic [63:0]           redirect_pc;     // Exact restart PC after bad slot

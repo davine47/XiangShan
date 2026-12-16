@@ -26,21 +26,89 @@ class SemantageIfuInstLane(implicit p: Parameters) extends BpuBundle with HasSem
   val predTaken:   Bool            = Bool()
 }
 
+/**
+ * Rev 4.0 TC-512 Hot-Path Closed-Loop 66-bit SPE Semantic Summary Sideband ({sltRdMask[31:0], loadRdMask[31:0], call, ret}).
+ */
+class SemantageTcSpeSummary(implicit p: Parameters) extends BpuBundle with HasSemantageParameters {
+  val valid:      Bool = Bool()
+  val blockStart: Pc   = Pc()
+  val sltRdMask:  UInt = UInt(32.W)
+  val loadRdMask: UInt = UInt(32.W)
+  val callValid:  Bool = Bool()
+  val retValid:   Bool = Bool()
+
+  def asPacked66: UInt = Cat(sltRdMask, loadRdMask, callValid, retValid)
+}
+
 class IfuToBpuSpeIO(implicit p: Parameters) extends BpuBundle with HasSemantageParameters {
   val fire:       Bool                      = Bool()
+  val tcHit:      Bool                      = Bool()
+  val tcSpe:      SemantageTcSpeSummary     = new SemantageTcSpeSummary
   val blockStart: Vec[Pc]                   = Vec(FetchPorts, Pc())
   val blockValid: Vec[Bool]                 = Vec(FetchPorts, Bool())
   val lanes:      Vec[SemantageIfuInstLane] = Vec(IBufferEnqueueWidth, new SemantageIfuInstLane)
 }
 
 /**
- * Speculative recovery snapshot for SPE (CRCU call-stack fingerprint, IFFU target flow, PPU return taint & SLT mask).
+ * Rev 4.0 TC-512 Hit/Miss & L1I Prefetch Grant Feedback from IFU -> FTQ Mode C Shadow Prefetcher & PrefetchQueue.
+ */
+class IfuToFtqTcFeedbackIO(implicit p: Parameters) extends BpuBundle with HasSemantageParameters {
+  val respValid: Bool = Bool()
+  val hit:       Bool = Bool()
+  val grantPf:   Bool = Bool()
+}
+
+/**
+ * Rev 4.0 IFU Predecode False-Hit / Bad-Target / Missed-JAL 1-Cycle FTB Auto-Repair Bundle.
+ */
+class SemantagePredecRepair(implicit p: Parameters) extends BpuBundle with HasSemantageParameters {
+  val valid:       Bool            = Bool()
+  val cfiPc:       GuardedPc       = GuardedPc()
+  val target:      GuardedPc       = GuardedPc()
+  val taken:       Bool            = Bool()
+  val attribute:   BranchAttribute = new BranchAttribute
+  val isFalseHit:  Bool            = Bool()
+}
+
+/**
+ * Rev 4.0 3.500 KiB S1 Mini-TAGE 28-bit Packed Entry & Checkpoint/Training Metadata.
+ */
+class SemantageMtageEntry(tagBits: Int, numSlots: Int, ctrWidth: Int) extends Bundle {
+  val tag: UInt      = UInt(tagBits.W)
+  val ctr: Vec[UInt] = Vec(numSlots, UInt(ctrWidth.W))
+  val u:   Bool      = Bool()
+}
+
+class SemantageMtageRedirectMeta(implicit p: Parameters) extends BpuBundle with HasSemantageParameters {
+  val ghrPre:      UInt = UInt(MtageGhrT2Len.W)
+  val slotMask:    UInt = UInt(MtageSlots.W)
+  val predDir:     UInt = UInt(MtageSlots.W)
+  val startPcBit5: Bool = Bool()
+}
+
+class SemantageMtageResolveMeta(implicit p: Parameters) extends BpuBundle with HasSemantageParameters {
+  val idxT1:    UInt                = UInt(MtageIdxBits.W)
+  val idxT2:    UInt                = UInt(MtageIdxBits.W)
+  val tagT1:    UInt                = UInt(MtageTagBits.W)
+  val tagT2:    UInt                = UInt(MtageTagBits.W)
+  val hitT1:    Bool                = Bool()
+  val hitT2:    Bool                = Bool()
+  val provider: UInt                = UInt(2.W) // 0: Base, 1: T1, 2: T2
+  val baseDir:  UInt                = UInt(MtageSlots.W)
+  val predDir:  UInt                = UInt(MtageSlots.W)
+  val entryT1:  SemantageMtageEntry = new SemantageMtageEntry(MtageTagBits, MtageSlots, MtageCtrWidth)
+  val entryT2:  SemantageMtageEntry = new SemantageMtageEntry(MtageTagBits, MtageSlots, MtageCtrWidth)
+}
+
+/**
+ * Speculative recovery snapshot for SPE v2 (NOS RAS+CRCU v2 call-stack fingerprint, IFFU target flow, PPU return taint & SLT mask).
  */
 class SemantageSpeRedirectMeta(implicit p: Parameters) extends BpuBundle with HasSemantageParameters {
   val callHist:   UInt = UInt(CallHistLength.W)
   val callFp0:    UInt = UInt(CallFpWidth.W)
   val callFp1:    UInt = UInt(CallFpWidth.W)
   val callFp2:    UInt = UInt(CallFpWidth.W)
+  val nosPtr:     UInt = UInt(log2Ceil(NosSpecDepth).W)
   val indTgtHist: UInt = UInt(IndTgtHistLength.W)
   val flowGhist:  UInt = UInt(FlowGhistLength.W)
   val rvSltMask:  UInt = UInt(32.W)
@@ -51,12 +119,13 @@ class SemantageSpeRedirectMeta(implicit p: Parameters) extends BpuBundle with Ha
  * Resolve training metadata for SPE GEHL tables.
  */
 class SemantageSpeResolveMeta(implicit p: Parameters) extends BpuBundle with HasSemantageParameters {
-  val ppuIdx:        Vec[Vec[UInt]] = Vec(PpuGehlLengths.length, Vec(SpeGehlWays, UInt(log2Ceil(SpeGehlSets).W)))
-  val crcuIdx:       Vec[UInt]      = Vec(CrcuGehlLengths.length, UInt(log2Ceil(SpeGehlSets).W))
-  val iffuIdx:       Vec[UInt]      = Vec(IffuGehlLengths.length, UInt(log2Ceil(SpeGehlSets).W))
-  val spePredVec:    Vec[Bool]      = Vec(NumBtbResultEntries, Bool())
-  val speUsedVec:    Vec[Bool]      = Vec(NumBtbResultEntries, Bool())
-  val speAboveTheta: Vec[Bool]      = Vec(NumBtbResultEntries, Bool())
+  val ppuIdx:        Vec[UInt] = Vec(PpuGehlLengths.length, UInt(log2Ceil(SpeGehlSets).W))
+  val crcuIdx:       Vec[UInt] = Vec(CrcuGehlLengths.length, UInt(log2Ceil(SpeGehlSets).W))
+  val iffuIdx:       Vec[UInt] = Vec(IffuGehlLengths.length, UInt(log2Ceil(SpeGehlSets).W))
+  val brOpHitMask:   UInt      = UInt(SpeGehlWays.W)
+  val spePredVec:    Vec[Bool] = Vec(NumBtbResultEntries, Bool())
+  val speUsedVec:    Vec[Bool] = Vec(NumBtbResultEntries, Bool())
+  val speAboveTheta: Vec[Bool] = Vec(NumBtbResultEntries, Bool())
 }
 
 /**
@@ -70,23 +139,24 @@ class SemantageLoopMeta(implicit p: Parameters) extends BpuBundle with HasSemant
 }
 
 /**
- * Anchor and online graph training bundles for ITLB-Gated Macro-Twig Shadow Prefetcher.
+ * Anchor and online graph training bundles for Rev 4.0 Mode C Adaptive ITLB-Gated Macro-Twig Shadow Prefetcher.
  */
 class SemantageShadowAnchor(implicit p: Parameters) extends BpuBundle with HasSemantageParameters {
-  val valid:   Bool      = Bool()
-  val startPc: GuardedPc = GuardedPc()
-  val target:  GuardedPc = GuardedPc()
-  val taken:   Bool      = Bool()
-  val dirMask: UInt      = UInt(4.W)
+  val valid:      Bool      = Bool()
+  val isOverride: Bool      = Bool()
+  val startPc:    GuardedPc = GuardedPc()
+  val target:     GuardedPc = GuardedPc()
+  val taken:      Bool      = Bool()
+  val dirMask:    UInt      = UInt(4.W)
 }
 
 class SemantageShadowTrain(implicit p: Parameters) extends BpuBundle with HasSemantageParameters {
-  val valid:     Bool      = Bool()
-  val startPc:   Pc        = Pc()
-  val nextPc:    Pc        = Pc()
-  val condCount: UInt      = UInt(2.W)
-  val dirMask:   UInt      = UInt(4.W)
-  val exitType:  UInt      = UInt(2.W) // 0: Fallthrough, 1: TakenCond, 2: Direct/Call, 3: Indirect/Ret
+  val valid:     Bool = Bool()
+  val startPc:   Pc   = Pc()
+  val nextPc:    Pc   = Pc()
+  val condCount: UInt = UInt(2.W)
+  val dirMask:   UInt = UInt(4.W)
+  val exitType:  UInt = UInt(2.W) // 0: Fallthrough, 1: TakenCond, 2: Direct/Call, 3: Indirect/Ret
 }
 
 class SemantageShadowPrefetchReq(implicit p: Parameters) extends BpuBundle with HasSemantageParameters {
@@ -96,11 +166,12 @@ class SemantageShadowPrefetchReq(implicit p: Parameters) extends BpuBundle with 
 }
 
 /**
- * Lookahead FTQ Intra-Block Multi-Slot Trajectory & Partial Rollback Descriptor.
+ * Lookahead FTQ Intra-Block Multi-Slot Trajectory & Partial Rollback Descriptor (with NOS CRCU v2 Prefix-CALL Replay).
  */
 class SemantageFtqSlotTraj(implicit p: Parameters) extends BpuBundle with HasSemantageParameters {
   val condSlotMask:      UInt = UInt(FetchBlockInstNum.W)
   val predDirMask:       UInt = UInt(FetchBlockInstNum.W)
+  val callSlotMask:      UInt = UInt(FetchBlockInstNum.W)
   val sealPosition:      UInt = UInt(CfiPositionWidth.W)
   val s3Confirmed:       Bool = Bool()
   val partialRolledBack: Bool = Bool()

@@ -39,6 +39,7 @@ import xiangshan.frontend.bpu.BpuRedirect
 import xiangshan.frontend.bpu.BpuTrain
 import xiangshan.frontend.bpu.BranchAttribute
 import xiangshan.frontend.bpu.BranchInfo
+import xiangshan.frontend.bpu.semantage.IfuToFtqTcFeedbackIO
 import xiangshan.frontend.ibuffer.IBufPtr
 import xiangshan.frontend.icache.HasICacheParameters
 import xiangshan.frontend.icache.ICacheCacheLineHelper
@@ -62,11 +63,16 @@ class BpuToFtqIO(implicit p: Parameters) extends FrontendBundle {
 }
 
 class FtqToBpuIO(implicit p: Parameters) extends FrontendBundle {
-  val redirect:        Valid[BpuRedirect]    = Valid(new BpuRedirect)
-  val train:           DecoupledIO[BpuTrain] = Decoupled(new BpuTrain)
-  val commit:          Valid[BpuCommit]      = Valid(new BpuCommit)
-  val bpuPtr:          FtqPtr                = Output(new FtqPtr)
-  val redirectFromIFU: Bool                  = Output(Bool())
+  val redirect:               Valid[BpuRedirect]    = Valid(new BpuRedirect)
+  val train:                  DecoupledIO[BpuTrain] = Decoupled(new BpuTrain)
+  val trainFtqIdx:            UInt                  = Output(UInt(log2Ceil(FtqSize).W))
+  val commit:                 Valid[BpuCommit]      = Valid(new BpuCommit)
+  val bpuPtr:                 FtqPtr                = Output(new FtqPtr)
+  val redirectFromIFU:        Bool                  = Output(Bool())
+  val predecFalseHit:         Valid[Pc]             = Valid(Pc())
+  val partialRollbackHasCall: Bool                  = Output(Bool())
+  val partialCallBrPc:        Pc                    = Output(Pc())
+  val partialCallRetPc:       Pc                    = Output(Pc())
 }
 
 // TODO: unify FetchRequestBundle (Ftq->Ifu) with FtqFetchRequest (Ftq->ICache.MainPipe)
@@ -147,6 +153,7 @@ class FrontendRedirect(implicit p: Parameters) extends FrontendBundle {
 
 class IfuToFtqIO(implicit p: Parameters) extends FrontendBundle {
   val wbRedirect: Valid[FrontendRedirect] = Valid(new FrontendRedirect)
+  val tcFeedback: IfuToFtqTcFeedbackIO    = new IfuToFtqTcFeedbackIO
 }
 
 class ExceptionType extends Bundle {

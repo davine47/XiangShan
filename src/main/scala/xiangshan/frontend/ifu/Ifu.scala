@@ -25,9 +25,11 @@ import utility.PerfCCT
 import utility.UIntToMask
 import utility.ValidHold
 import utility.XORFold
+import utility.XSError
 import utility.XSPerfAccumulate
 import utils.DuplicateInit
 import xiangshan.FrontendTdataDistributeIO
+import xiangshan.TriggerAction
 import xiangshan.cache.mmu.HasTlbConst
 import xiangshan.frontend.BackendRedirectTopdown
 import xiangshan.frontend.ExceptionType
@@ -44,6 +46,7 @@ import xiangshan.frontend.InstrUncacheToIfuIO
 import xiangshan.frontend.PreDecodeInfo
 import xiangshan.frontend.bpu.BranchAttribute
 import xiangshan.frontend.bpu.semantage.IfuToBpuSpeIO
+import xiangshan.frontend.bpu.semantage.SemantageTraceCache
 import xiangshan.frontend.ibuffer.IBufPtr
 
 class Ifu(implicit p: Parameters) extends IfuModule
@@ -76,8 +79,9 @@ class Ifu(implicit p: Parameters) extends IfuModule
     // debug extension: frontend trigger
     val frontendTrigger: FrontendTdataDistributeIO = Flipped(new FrontendTdataDistributeIO)
 
-    // Backend: csr control
-    val csrFsIsOff: Bool = Input(Bool())
+    // Backend: csr control & 1-cycle FENCE.I / SFENCE.VMA / SATP coherency flush
+    val csrFsIsOff:     Bool = Input(Bool())
+    val coherencyFlush: Bool = Input(Bool())
 
     // Topdown analysis
     val backendRedirectTopdown: BackendRedirectTopdown = Input(new BackendRedirectTopdown)
@@ -95,6 +99,7 @@ class Ifu(implicit p: Parameters) extends IfuModule
   private val perfAnalyzer       = Module(new IfuPerfAnalysis)
   private val uncacheUnit        = Module(new IfuUncacheUnit)
   private val uncacheRvcExpander = Module(new RvcExpander)
+  private val traceCache         = Module(new SemantageTraceCache)
 
   // alias
   private val (toFtq, fromFtq) = (io.toFtq, io.fromFtq)
@@ -139,6 +144,25 @@ class Ifu(implicit p: Parameters) extends IfuModule
   s0_flushFromBpu := fromFtq.flushFromBpu.shouldFlushByStage3(s0_fetchBlock(0).ftqIdx, s0_valid)
 
   private val s0_prevEndIsHalfRvi = RegInit(false.B)
+
+  // Wangjie Rev 4.0 TC-512 Stage-0 Parallel Lookup (single aligned self-contained cacheable fetch block)
+  private val s0_tcEligible = s0_fire &&
+    s0_fetchBlock(0).valid && !s0_fetchBlock(1).valid &&
+    !s0_prevEndIsHalfRvi &&
+    !s0_icacheMeta(0).isUncache &&
+    s0_icacheMeta(0).exception.isNone &&
+    !s0_icacheMeta(0).isBackendException &&
+    !s0_icacheMeta(0).hasSatpFlush
+
+  traceCache.io.enable         := frontendParameters.bpuParameters.semantageParameters.EnableTraceCache.B
+  traceCache.io.coherencyFlush := io.coherencyFlush
+  traceCache.io.s0_reqValid    := s0_tcEligible
+  traceCache.io.s0_stall       := false.B
+  traceCache.io.s0_flush       := s0_flush
+  traceCache.io.s0_startPc     := s0_fetchBlock(0).startVAddr.unGuard
+  traceCache.io.s0_endOffset   := s0_fetchBlock(0).takenCfiOffset.bits
+  traceCache.io.s0_taken       := s0_fetchBlock(0).takenCfiOffset.valid
+  traceCache.io.s0_fsIsOff     := io.csrFsIsOff
 
   private val s0_totalEndPos = Mux(
     s0_fetchBlock(1).valid,
@@ -436,13 +460,10 @@ class Ifu(implicit p: Parameters) extends IfuModule
   dontTouch(s2_expandedInstrDataVec)
 
   private val s2_expandedInstrVec = WireDefault(s2_alignedInstrVec)
-  s2_expandedInstrVec.zip(s2_expandedInstrDataVec).foreach { case (instr, expandedData) =>
-    instr.data := expandedData
-  }
 
-  private val s2_blockSel          = VecInit(s2_expandedInstrVec.map(_.blockSel))
-  private val s2_endOffsetVec      = VecInit(s2_expandedInstrVec.map(_.endOffset))
-  private val s2_isCrossBlockInstr = VecInit(s2_expandedInstrVec.map(_.isCrossBlockInstr))
+  private val s2_blockSel          = VecInit(s2_alignedInstrVec.map(_.blockSel))
+  private val s2_endOffsetVec      = VecInit(s2_alignedInstrVec.map(_.endOffset))
+  private val s2_isCrossBlockInstr = VecInit(s2_alignedInstrVec.map(_.isCrossBlockInstr))
   dontTouch(s2_blockSel)
 
   private val s2_useUncacheFetch = RegEnable(s1_useUncacheFetch, false.B, s1_fire)
@@ -530,9 +551,115 @@ class Ifu(implicit p: Parameters) extends IfuModule
   frontendTrigger.io.frontendTrigger := io.frontendTrigger
   private val s2_alignTriggered = frontendTrigger.io.triggered
 
+  /* ** Wangjie Rev 4.0 TC-512 Decoded Trace Cache Hot-Path Bypass, Self-Check & Cold TFB Commit ** */
+  traceCache.io.s1_fire  := s1_fire
+  traceCache.io.s1_flush := s1_flush
+  traceCache.io.s2_fire  := s2_fire
+  traceCache.io.s2_flush := s2_flush
+
+  private val s2_rvcIll           = VecInit(rvcExpanders.map(_.io.ill))
+  private val s2_rvcExceptionMask = s2_fixedInstrValid & s2_rvcIll.asUInt
+
+  private val s2_hasPredecFault = VecInit((0 until IBufferEnqueueWidth).map { i =>
+    val v     = s2_alignedInstrValid(i)
+    val pd    = s2_alignedPdInfoVec(i)
+    val instr = s2_alignedInstrVec(i)
+    v && (
+      ((pd.brAttribute.isDirect || pd.brAttribute.isIndirect) && !instr.isPredTaken) ||
+        (pd.notCFI && instr.isPredTaken) ||
+        instr.invalidTaken
+    )
+  }).asUInt.orR
+  private val s2_hasTrigger = VecInit(s2_alignTriggered.map(_ =/= TriggerAction.None)).asUInt.orR
+
+  private val s2_tcCleanBlock =
+    s2_firstValid && !s2_secondValid &&
+      !s2_useUncacheFetch &&
+      !s2_prevEndIsHalfRviInfo.valid &&
+      !s2_firstEndHalfRvi.valid &&
+      !s2_icacheMeta(0).exception.hasException &&
+      !s2_icacheMeta(0).isBackendException &&
+      !s2_icacheMeta(0).hasSatpFlush &&
+      !s2_rvcExceptionMask.orR &&
+      !s2_hasPredecFault &&
+      !s2_hasTrigger
+
+  private val s2_tcBypassActive = traceCache.io.s2_hit && s2_tcCleanBlock
+  private val s2_tcAlignedUops  = align(traceCache.io.s2_uops, s2_alignShiftNum)
+
+  private val s2_finalExpandedInstrDataVec = VecInit((0 until IBufferEnqueueWidth).map { i =>
+    Mux(s2_tcBypassActive && s2_fixedInstrValid(i), s2_tcAlignedUops(i), s2_expandedInstrDataVec(i))
+  })
+  s2_expandedInstrVec.zip(s2_finalExpandedInstrDataVec).foreach { case (instr, expandedData) =>
+    instr.data := expandedData
+  }
+
+  // Hardware bit-exact cycle-by-cycle verification between TC-512 hot uops and cold RVC expanders
+  private val s2_tcUopMismatch = VecInit((0 until IBufferEnqueueWidth).map { i =>
+    s2_fixedInstrValid(i) && (s2_tcAlignedUops(i) =/= s2_expandedInstrDataVec(i))
+  }).asUInt.orR
+  XSError(
+    s2_fire && s2_tcBypassActive && (((traceCache.io.s2_uopCntM1 +& 1.U) =/= s2_instrCount) || s2_tcUopMismatch),
+    "SemantageTraceCache hot-path uop mismatch against cold RVC expander!"
+  )
+
+  private val s2_unshiftedColdUops = VecInit((0 until 32).map { k =>
+    MuxLookup(s2_alignShiftNum, s2_expandedInstrDataVec(k))(Seq(
+      0.U -> s2_expandedInstrDataVec(k),
+      1.U -> s2_expandedInstrDataVec(k + 1),
+      2.U -> s2_expandedInstrDataVec(k + 2),
+      3.U -> s2_expandedInstrDataVec(k + 3)
+    ))
+  })
+  private val s2_blockHasBranch = VecInit((0 until IBufferEnqueueWidth).map { i =>
+    s2_fixedInstrValid(i) && !s2_alignedPdInfoVec(i).notCFI
+  }).asUInt.orR
+  private val s2_blockHasCall = VecInit((0 until IBufferEnqueueWidth).map { i =>
+    s2_fixedInstrValid(i) && s2_alignedPdInfoVec(i).brAttribute.hasPush && !s2_alignedPdInfoVec(i).brAttribute.hasPop
+  }).asUInt.orR
+  private val s2_blockHasRet = VecInit((0 until IBufferEnqueueWidth).map { i =>
+    s2_fixedInstrValid(i) && s2_alignedPdInfoVec(i).brAttribute.hasPop && !s2_alignedPdInfoVec(i).brAttribute.hasPush
+  }).asUInt.orR
+  private val (s2_speSltMask, s2_speLoadMask) = {
+    var sltM  = 0.U(32.W)
+    var loadM = 0.U(32.W)
+    for (i <- 0 until IBufferEnqueueWidth) {
+      val v       = s2_fixedInstrValid(i)
+      val inst    = s2_expandedInstrDataVec(i)
+      val op      = inst(6, 0)
+      val rd      = inst(11, 7)
+      val f3      = inst(14, 12)
+      val isLoad  = op === "b0000011".U
+      val isOpImm = op === "b0010011".U || op === "b0011011".U
+      val isOpReg = op === "b0110011".U || op === "b0111011".U
+      val isLui   = op === "b0110111".U || op === "b0010111".U
+      val isJ     = op === "b1101111".U || op === "b1100111".U
+      val wrRd    = v && (rd =/= 0.U) && (isLoad || isOpImm || isOpReg || isLui || isJ)
+      val isSlt   = (op === "b0010011".U || op === "b0110011".U) && (f3 === "b010".U || f3 === "b011".U)
+      val rdOH    = Mux(wrRd, UIntToOH(rd, 32), 0.U(32.W))
+      loadM = (loadM & (~rdOH).asUInt) | Mux(wrRd && isLoad, rdOH, 0.U(32.W))
+      sltM  = (sltM & (~rdOH).asUInt) | Mux(wrRd && isSlt, rdOH, 0.U(32.W))
+    }
+    (sltM, loadM)
+  }
+
+  traceCache.io.fillValid      := s2_fire && !s2_flush && s2_tcCleanBlock && !s2_tcBypassActive
+  traceCache.io.fillStartPc    := s2_fetchBlock(0).startVAddr.unGuard
+  traceCache.io.fillEndOffset  := s2_fetchBlock(0).takenCfiOffset.bits
+  traceCache.io.fillTaken      := s2_fetchBlock(0).takenCfiOffset.valid
+  traceCache.io.fillFsIsOff    := io.csrFsIsOff
+  traceCache.io.fillUopCnt     := s2_instrCount.pad(6)
+  traceCache.io.fillHasBranch  := s2_blockHasBranch
+  traceCache.io.fillUops       := s2_unshiftedColdUops
+  traceCache.io.fillSpeSummary := Cat(s2_speSltMask, s2_speLoadMask, s2_blockHasCall, s2_blockHasRet)
+
+  toFtq.tcFeedback.respValid := s2_fire && !s2_flush && traceCache.io.s2_respValid && s2_tcCleanBlock
+  toFtq.tcFeedback.hit       := s2_tcBypassActive
+  toFtq.tcFeedback.grantPf   := traceCache.io.s1_grantPf
+
   /* ** send to IBuffer ** */
   io.toIBuffer.valid          := s2_toIBufferValid
-  io.toIBuffer.bits.instrs    := s2_expandedInstrDataVec
+  io.toIBuffer.bits.instrs    := s2_finalExpandedInstrDataVec
   io.toIBuffer.bits.valid     := s2_alignedInstrValid
   io.toIBuffer.bits.enqEnable := s2_fixedInstrValid
   io.toIBuffer.bits.isRvc     := s2_expandedInstrVec.map(_.isRvc)
@@ -565,8 +692,6 @@ class Ifu(implicit p: Parameters) extends IfuModule
   })
   private val enq = io.toIBuffer.bits.enqEnable
 
-  private val s2_rvcIll           = VecInit(rvcExpanders.map(_.io.ill))
-  private val s2_rvcExceptionMask = s2_fixedInstrValid & s2_rvcIll.asUInt
   private val s2_firstHasRvcIll   = ((~select.asUInt).asUInt & s2_rvcExceptionMask).orR
   private val s2_rvcException     = ExceptionType.fromRvcExpander(s2_rvcExceptionMask.orR, s2_valid)
 
@@ -718,15 +843,18 @@ class Ifu(implicit p: Parameters) extends IfuModule
   uncacheRedirect.halfRviInfo.bits.pc   := uncachePc
   uncacheRedirect.halfRviInfo.bits.data := uncacheData(15, 0)
 
-  // Wangjie SEMANTAGE Path B Zero-Backend-Forwarding Stage-2 Stream -> BPU SPE
-  io.toBpuSpe.fire       := s2_fire && !s2_useUncacheFetch
-  io.toBpuSpe.blockStart := VecInit(s2_fetchBlock.map(_.startVAddr.unGuard))
-  io.toBpuSpe.blockValid := VecInit((0 until FetchPorts).map(i => if (i == 0) s2_firstValid else s2_secondValid))
+  // Wangjie SEMANTAGE Rev 4.0 Dual-Source Stage-2 Stream (Hot TC-512 66b SPE Sideband + Cold Expanded Lanes) -> BPU SPE
+  io.toBpuSpe.fire          := s2_fire && !s2_useUncacheFetch
+  io.toBpuSpe.tcHit         := s2_tcBypassActive
+  io.toBpuSpe.tcSpe         := traceCache.io.s2_speSummary
+  io.toBpuSpe.tcSpe.valid   := s2_tcBypassActive && traceCache.io.s2_speSummary.valid
+  io.toBpuSpe.blockStart    := VecInit(s2_fetchBlock.map(_.startVAddr.unGuard))
+  io.toBpuSpe.blockValid    := VecInit((0 until FetchPorts).map(i => if (i == 0) s2_firstValid else s2_secondValid))
   for (i <- 0 until IBufferEnqueueWidth) {
     val laneEn = io.toIBuffer.bits.enqEnable(i) && io.toIBuffer.bits.valid(i) && !s2_useUncacheFetch
     io.toBpuSpe.lanes(i).valid       := laneEn
     io.toBpuSpe.lanes(i).pc          := s2_alignedInstrPcVec(i).unGuard
-    io.toBpuSpe.lanes(i).instr       := s2_expandedInstrDataVec(i)
+    io.toBpuSpe.lanes(i).instr       := s2_finalExpandedInstrDataVec(i)
     io.toBpuSpe.lanes(i).ftqPtr      := io.toIBuffer.bits.ftqPtr(i)
     io.toBpuSpe.lanes(i).isLastInFtq := io.toIBuffer.bits.isLastInFtqEntry(i)
     io.toBpuSpe.lanes(i).attribute   := s2_alignedPdInfoVec(i).brAttribute

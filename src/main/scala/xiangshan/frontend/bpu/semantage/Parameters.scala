@@ -8,14 +8,41 @@ import chisel3.util._
 import xiangshan.frontend.bpu.HasBpuParameters
 
 case class SemantageParameters(
-    // Master switches (all enabled by default in DefaultConfig for maximum integration)
+    // Master switches (all enabled by default in DefaultConfig for Rev 4.0 maximum integration)
     EnableSpe:                Boolean = true,
     EnableLoopOverride:       Boolean = true,
     EnableShadowPrefetcher:   Boolean = true,
     EnableMultiExitUftb:      Boolean = true,
     EnableFtqPartialRollback: Boolean = true,
+    EnableS1MiniTage:         Boolean = true,
+    EnableAsbAheadCtrl:       Boolean = true,
+    EnableTraceCache:         Boolean = true,
+    EnablePredecAutoRepair:   Boolean = true,
 
-    // SPE (Path B PPU + Unified NOS RAS/CRCU + IFFU) — 8 ways matching 32B fetch-block SC ways (cfiPosition[3:1])
+    // Rev 4.0 S1 Single-Cycle Mini-TAGE (2 x 512 x 28b = 28,672 bits = 3.500 KiB exact)
+    MtageBanks:       Int = 2,
+    MtageEntries:     Int = 512,
+    MtageTagBits:     Int = 9,
+    MtageSlots:       Int = 6,
+    MtageCtrWidth:    Int = 3,
+    MtageGhrT1Len:    Int = 10,
+    MtageGhrT2Len:    Int = 28,
+    MtageUDecayLog2:  Int = 10,
+    MtageS1FwdOnColl: Boolean = false, // S1_FWD_ON_COLL = 0 saves ~20 ps for 3.0 GHz loop
+
+    // Rev 4.0 2-Entry Ahead-Shadow Buffer (ASB) & 1R1W S3 Controller
+    AsbEntries:    Int = 2,
+    AsbGhrTagBits: Int = 16,
+
+    // Rev 4.0 TC-512 Decoded Trace Cache (128x4 = 512 entries, Dual 16-uop Power-Gated Banks = 64 KiB)
+    // + 512 x 66b (4.125 KiB) Closed-Loop SPE Semantic Summary Sideband
+    TcSets:        Int = 128,
+    TcWays:        Int = 4,
+    TcBankUops:    Int = 16,
+    TcEpochWidth:  Int = 4,
+    TcSpeSumWidth: Int = 66,
+
+    // SPE v2 (Path B PPU + Unified NOS RAS-32/CRCU v2 + IFFU + TC-512 Hot-Path Closed-Loop)
     BrOpCacheSets:    Int = 128,
     BrOpCacheWays:    Int = 8,
     BrOpCacheTagBits: Int = 11,
@@ -29,11 +56,12 @@ case class SemantageParameters(
     CallFpWidth:      Int = 12,
     IndTgtHistLength: Int = 28,
     FlowGhistLength:  Int = 28,
+    NosSpecDepth:     Int = 32,
     InitSpeTheta:     Int = 28,
-    MinSpeTheta:      Int = 12,
+    MinSpeTheta:      Int = 14,
     MaxSpeTheta:      Int = 96,
 
-    // Trimmed 4-way Skewed-Associative Loop Override Predictor (LOGL = 6 -> 64 entries)
+    // Trimmed 4-way Skewed-Associative Loop Override Predictor (64 entries)
     LoopSets:      Int = 16,
     LoopWays:      Int = 4,
     LoopTagWidth:  Int = 10,
@@ -41,19 +69,23 @@ case class SemantageParameters(
     LoopConfWidth: Int = 4,
     LoopAgeWidth:  Int = 3,
 
-    // ITLB-Gated Macro-Twig Shadow Prefetcher (Route-B 8-hop Out-of-Band Graph Walker)
-    ShadowShapeSets:    Int = 256,
-    ShadowShapeWays:    Int = 4,
-    ShadowShapeTagBits: Int = 11,
-    ShadowDirectSets:   Int = 256,
-    ShadowDirectWays:   Int = 2,
-    ShadowDirectTagBits: Int = 11,
-    ShadowForkSets:     Int = 128,
-    ShadowForkWays:     Int = 2,
-    ShadowForkTagBits:  Int = 9,
-    ShadowMaxHops:      Int = 8,
-    ShadowRecentFilter: Int = 8
+    // Rev 4.0 Mode C Macro-Twig Shadow Prefetcher (512x4 DirectSynapse + LeanFork + 256-win <85.15% TC-Hit ITLB Gate)
+    ShadowShapeSets:        Int = 256,
+    ShadowShapeWays:        Int = 4,
+    ShadowShapeTagBits:     Int = 11,
+    ShadowDirectSets:       Int = 512,
+    ShadowDirectWays:       Int = 4,
+    ShadowDirectTagBits:    Int = 12,
+    ShadowForkSets:         Int = 128,
+    ShadowForkWays:         Int = 2,
+    ShadowForkTagBits:      Int = 9,
+    ShadowMaxHops:          Int = 6,
+    ShadowRecentFilter:     Int = 8,
+    ShadowTcWinSize:        Int = 256,
+    ShadowTcItlbGateThresh: Int = 218 // 218 / 256 ~= 85.15%
 ) {
+  require(isPow2(MtageEntries) && MtageBanks == 2 && MtageSlots == 6)
+  require(isPow2(TcSets) && TcWays == 4 && TcBankUops == 16)
   require(isPow2(BrOpCacheSets) && isPow2(BrOpCacheWays))
   require(isPow2(GehlSets) && isPow2(GehlWays))
   require(isPow2(LoopSets) && LoopWays == 4)
@@ -68,6 +100,34 @@ trait HasSemantageParameters extends HasBpuParameters {
   def EnableSemantageShadowPrefetcher: Boolean = semantageParams.EnableShadowPrefetcher
   def EnableSemantageMultiExitUftb:    Boolean = semantageParams.EnableMultiExitUftb
   def EnableSemantageFtqRollback:      Boolean = semantageParams.EnableFtqPartialRollback
+  def EnableSemantageS1MiniTage:       Boolean = semantageParams.EnableS1MiniTage
+  def EnableSemantageAsbCtrl:          Boolean = semantageParams.EnableAsbAheadCtrl
+  def EnableSemantageTraceCache:       Boolean = semantageParams.EnableTraceCache
+  def EnableSemantagePredecAutoRepair: Boolean = semantageParams.EnablePredecAutoRepair
+
+  def MtageBanks:       Int     = semantageParams.MtageBanks
+  def MtageEntries:     Int     = semantageParams.MtageEntries
+  def MtageIdxBits:     Int     = log2Ceil(MtageEntries)
+  def MtageTagBits:     Int     = semantageParams.MtageTagBits
+  def MtageSlots:       Int     = semantageParams.MtageSlots
+  def MtageCtrWidth:    Int     = semantageParams.MtageCtrWidth
+  def MtageGhrT1Len:    Int     = semantageParams.MtageGhrT1Len
+  def MtageGhrT2Len:    Int     = semantageParams.MtageGhrT2Len
+  def MtageUDecayLog2:  Int     = semantageParams.MtageUDecayLog2
+  def MtageS1FwdOnColl: Boolean = semantageParams.MtageS1FwdOnColl
+
+  def AsbEntries:    Int = semantageParams.AsbEntries
+  def AsbGhrTagBits: Int = semantageParams.AsbGhrTagBits
+
+  def TcSets:        Int = semantageParams.TcSets
+  def TcWays:        Int = semantageParams.TcWays
+  def TcSetBits:     Int = log2Ceil(TcSets)
+  def TcWayBits:     Int = log2Ceil(TcWays)
+  def TcLineBits:    Int = TcSetBits + TcWayBits
+  def TcBankUops:    Int = semantageParams.TcBankUops
+  def TcMaxUops:     Int = TcBankUops * 2
+  def TcEpochWidth:  Int = semantageParams.TcEpochWidth
+  def TcSpeSumWidth: Int = semantageParams.TcSpeSumWidth
 
   def BrOpCacheSets:    Int = semantageParams.BrOpCacheSets
   def BrOpCacheWays:    Int = semantageParams.BrOpCacheWays
@@ -84,6 +144,7 @@ trait HasSemantageParameters extends HasBpuParameters {
   def CallFpWidth:      Int = semantageParams.CallFpWidth
   def IndTgtHistLength: Int = semantageParams.IndTgtHistLength
   def FlowGhistLength:  Int = semantageParams.FlowGhistLength
+  def NosSpecDepth:     Int = semantageParams.NosSpecDepth
 
   def LoopSets:      Int = semantageParams.LoopSets
   def LoopWays:      Int = semantageParams.LoopWays
@@ -92,15 +153,17 @@ trait HasSemantageParameters extends HasBpuParameters {
   def LoopConfWidth: Int = semantageParams.LoopConfWidth
   def LoopAgeWidth:  Int = semantageParams.LoopAgeWidth
 
-  def ShadowShapeSets:     Int = semantageParams.ShadowShapeSets
-  def ShadowShapeWays:     Int = semantageParams.ShadowShapeWays
-  def ShadowShapeTagBits:  Int = semantageParams.ShadowShapeTagBits
-  def ShadowDirectSets:    Int = semantageParams.ShadowDirectSets
-  def ShadowDirectWays:    Int = semantageParams.ShadowDirectWays
-  def ShadowDirectTagBits: Int = semantageParams.ShadowDirectTagBits
-  def ShadowForkSets:      Int = semantageParams.ShadowForkSets
-  def ShadowForkWays:      Int = semantageParams.ShadowForkWays
-  def ShadowForkTagBits:   Int = semantageParams.ShadowForkTagBits
-  def ShadowMaxHops:       Int = semantageParams.ShadowMaxHops
-  def ShadowRecentFilter:  Int = semantageParams.ShadowRecentFilter
+  def ShadowShapeSets:        Int = semantageParams.ShadowShapeSets
+  def ShadowShapeWays:        Int = semantageParams.ShadowShapeWays
+  def ShadowShapeTagBits:     Int = semantageParams.ShadowShapeTagBits
+  def ShadowDirectSets:       Int = semantageParams.ShadowDirectSets
+  def ShadowDirectWays:       Int = semantageParams.ShadowDirectWays
+  def ShadowDirectTagBits:    Int = semantageParams.ShadowDirectTagBits
+  def ShadowForkSets:         Int = semantageParams.ShadowForkSets
+  def ShadowForkWays:         Int = semantageParams.ShadowForkWays
+  def ShadowForkTagBits:      Int = semantageParams.ShadowForkTagBits
+  def ShadowMaxHops:          Int = semantageParams.ShadowMaxHops
+  def ShadowRecentFilter:     Int = semantageParams.ShadowRecentFilter
+  def ShadowTcWinSize:        Int = semantageParams.ShadowTcWinSize
+  def ShadowTcItlbGateThresh: Int = semantageParams.ShadowTcItlbGateThresh
 }

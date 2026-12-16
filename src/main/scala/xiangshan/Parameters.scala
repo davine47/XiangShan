@@ -220,7 +220,7 @@ case class XSCoreParameters
     name = "itlb",
     fetchi = true,
     useDmode = false,
-    NWays = 48,
+    NWays = 64, // Wangjie Rev 4.0: 64-entry Fully-Associative Tree-PLRU L1 ITLB
   ),
   itlbPortNum: Int = 1, // ICache does not support cross-page fetch in V3, we need only 1 port
   ipmpPortNum: Int = 2, // ICache(PrefetchPipe + MainPipe)

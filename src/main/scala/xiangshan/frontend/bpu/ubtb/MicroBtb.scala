@@ -1,5 +1,5 @@
-// Copyright (c) 2024-2025 Beijing Institute of Open Source Chip (BOSC)
-// Copyright (c) 2020-2025 Institute of Computing Technology, Chinese Academy of Sciences
+// Copyright (c) 2024-2026 Beijing Institute of Open Source Chip (BOSC)
+// Copyright (c) 2020-2026 Institute of Computing Technology, Chinese Academy of Sciences
 // Copyright (c) 2020-2021 Peng Cheng Laboratory
 //
 // XiangShan is licensed under Mulan PSL v2.
@@ -26,11 +26,24 @@ import xiangshan.frontend.bpu.BranchAttribute
 import xiangshan.frontend.bpu.HasFastTrainIO
 import xiangshan.frontend.bpu.Prediction
 
-// TODO: 2-taken
+/**
+ * Wangjie Rev 4.0 Enhanced Multi-Exit MicroBtb (uFTB):
+ * - Dual-Exit Slot1 + Slot2 support
+ * - Parallel S1 Mini-TAGE 6-Slot Dynamic Direction Override input (`s1MtageHit`, `s1MtageDir`)
+ * - Exports `s1BaseSlotMask` and `s1BaseDirMask` to `SemantageS1MiniTage` (zero extra Base SRAM!)
+ * - 1-Cycle IFU Predecode False-Hit Immediate Auto-Repair (`predecFalseHitValid`, `predecFalseHitPc`)
+ */
 class MicroBtb(implicit p: Parameters) extends BasePredictor with HasMicroBtbParameters with Helpers {
+  private val numMtageSlots = bpuParameters.semantageParameters.MtageSlots
+
   class MicroBtbIO(implicit p: Parameters) extends BasePredictorIO with HasFastTrainIO {
-    // predict
-    val prediction: Valid[Prediction] = Output(Valid(new Prediction))
+    val s1MtageHit:     Bool              = Input(Bool())
+    val s1MtageDir:     UInt              = Input(UInt(numMtageSlots.W))
+    val predecFalseHit: Valid[Pc]         = Input(Valid(Pc()))
+
+    val s1BaseSlotMask: UInt              = Output(UInt(numMtageSlots.W))
+    val s1BaseDirMask:  UInt              = Output(UInt(numMtageSlots.W))
+    val prediction:     Valid[Prediction] = Output(Valid(new Prediction))
   }
 
   val io: MicroBtbIO = IO(new MicroBtbIO)
@@ -44,20 +57,21 @@ class MicroBtb(implicit p: Parameters) extends BasePredictor with HasMicroBtbPar
   io.sramResetDone := true.B
   io.trainReady    := true.B
 
+  private def posToSlot6(pos: UInt): UInt = {
+    val padded = pos.pad(CfiPositionWidth)
+    val q      = padded(CfiPositionWidth - 1, (CfiPositionWidth - 3).max(0))
+    Mux(q >= (numMtageSlots - 1).U, (numMtageSlots - 1).U(3.W), q.pad(3))
+  }
+
   /* *** submodules *** */
   private val entries = RegInit(VecInit(Seq.fill(NumEntries)(0.U.asTypeOf(new MicroBtbEntry))))
 
   private val replacer = Module(new MicroBtbReplacer)
   replacer.io.usefulCnt := VecInit(entries.map(_.usefulCnt))
 
-  /* *** predict stage 0 ***
-   * - io.startPc timing might be bad, simply cache it
-   * - read entries
-   * - check if it's hit
-   */
+  /* *** predict stage 0 *** */
   private val s0_fire = io.stageCtrl.s0_fire && io.enable
 
-  // we need these to determine s0_hitT1Victim, so declare first
   private val t1_fire     = Wire(Bool())
   private val t1_allocate = Wire(Bool())
 
@@ -70,31 +84,51 @@ class MicroBtb(implicit p: Parameters) extends BasePredictor with HasMicroBtbPar
   private val s0_hitIdx      = OHToUInt(s0_hitOH)
   private val s0_hitT1Victim = t1_fire && t1_allocate && replacer.io.victim === s0_hitIdx
 
-  /* *** predict stage 1 ***
-   * - generate prediction
-   * - update replacer
-   */
-  private val s1_fire = io.stageCtrl.s1_fire && io.enable
-
-  private val s1_startPc = RegEnable(s0_startPc, s0_fire)
-
+  /* *** predict stage 1 *** */
+  private val s1_fire        = io.stageCtrl.s1_fire && io.enable
+  private val s1_startPc     = RegEnable(s0_startPc, s0_fire)
   private val s1_hitOH       = RegEnable(s0_hitOH, s0_fire)
   private val s1_hitT1Victim = RegEnable(s0_hitT1Victim, s0_fire)
 
-  // if hit t1 victim, the original entry pointed by s1_hitOH is overwritten in this cycle, treat as a miss
   private val s1_hit = s1_hitOH.orR && !s1_hitT1Victim
-  // Count wrong hits due to the hit entry being replaced by fastTrain in the same cycle.
   XSPerfAccumulate("false_hit", s1_hitOH.orR && s1_hitT1Victim)
 
   private val s1_hitIdx   = OHToUInt(s1_hitOH)
   private val s1_hitEntry = Mux1H(s1_hitOH, entries)
 
-  // SEMANTAGE Multi-Exit uFTB (dir_mask + slot2 secondary exit selection)
   private val enableMultiExit = bpuParameters.semantageParameters.EnableMultiExitUftb
   private val s1_slot1IsCond  = s1_hitEntry.slot1.attribute.isConditional
-  private val s1_slot1Taken   = !s1_slot1IsCond || (!enableMultiExit.B || s1_hitEntry.slot1.dirCtr(1))
-  private val s1_useSlot2     = enableMultiExit.B && !s1_slot1Taken && s1_hitEntry.slot2.valid && s1_hitEntry.slot2.taken
-  private val s1_anyTaken     = s1_slot1Taken || s1_useSlot2
+  private val s1_slot2IsCond  = s1_hitEntry.slot2.valid && s1_hitEntry.slot2.attribute.isConditional
+  private val s1_slot1Idx6    = posToSlot6(s1_hitEntry.slot1.position)
+  private val s1_slot2Idx6    = posToSlot6(s1_hitEntry.slot2.position)
+
+  private val s1_baseSlot1Taken = !enableMultiExit.B || s1_hitEntry.slot1.dirCtr(1)
+  private val s1_baseSlot2Taken = s1_hitEntry.slot2.taken
+
+  // Export 6-slot base direction & slot mask to SemantageS1MiniTage
+  private val baseMaskW = WireInit(VecInit.fill(numMtageSlots)(false.B))
+  private val baseDirW  = WireInit(VecInit.fill(numMtageSlots)(false.B))
+  when(s1_hit) {
+    when(s1_slot1IsCond) {
+      baseMaskW(s1_slot1Idx6) := true.B
+      baseDirW(s1_slot1Idx6)  := s1_baseSlot1Taken
+    }
+    when(enableMultiExit.B && s1_slot2IsCond) {
+      baseMaskW(s1_slot2Idx6) := true.B
+      baseDirW(s1_slot2Idx6)  := s1_baseSlot2Taken
+    }
+  }
+  io.s1BaseSlotMask := baseMaskW.asUInt
+  io.s1BaseDirMask  := baseDirW.asUInt
+
+  // Combine uFTB base direction with parallel S1 Mini-TAGE dynamic override
+  private val s1_slot1CondTaken = Mux(io.s1MtageHit, io.s1MtageDir(s1_slot1Idx6), s1_baseSlot1Taken)
+  private val s1_slot2CondTaken = Mux(io.s1MtageHit, io.s1MtageDir(s1_slot2Idx6), s1_baseSlot2Taken)
+
+  private val s1_slot1Taken = !s1_slot1IsCond || s1_slot1CondTaken
+  private val s1_slot2Taken = s1_hitEntry.slot2.valid && Mux(s1_hitEntry.slot2.attribute.isConditional, s1_slot2CondTaken, s1_hitEntry.slot2.taken)
+  private val s1_useSlot2   = enableMultiExit.B && !s1_slot1Taken && s1_slot2Taken
+  private val s1_anyTaken   = s1_slot1Taken || s1_useSlot2
 
   io.prediction.valid            := s1_hit && io.enable
   io.prediction.bits.taken       := s1_hit && s1_anyTaken
@@ -107,18 +141,15 @@ class MicroBtb(implicit p: Parameters) extends BasePredictor with HasMicroBtbPar
   io.prediction.bits.attribute := Mux(s1_useSlot2, s1_hitEntry.slot2.attribute, s1_hitEntry.slot1.attribute)
 
   XSPerfAccumulate("semantage_uftb_use_slot2", s1_hit && s1_fire && s1_useSlot2)
+  XSPerfAccumulate("semantage_uftb_mtage_dir_override", s1_hit && s1_fire && io.s1MtageHit && s1_slot1IsCond && (s1_slot1CondTaken =/= s1_baseSlot1Taken))
 
-  // update replacer
   replacer.io.predTouch.valid := s1_hit && s1_fire
   replacer.io.predTouch.bits  := s1_hitIdx
 
-  /* *** train stage 0 ***
-   * - select from fastTrain (Bpu s3) or resolveTrain (Backend) and latch
-   */
+  /* *** train stage 0 *** */
   private val t0_useFast    = io.fastTrain.get.valid
   private val t0_useResolve = io.stageCtrl.t0_fire && io.train.mispredictBranch.valid
 
-  // resolve's mispredict has higher priority
   private val t0_fire    = (t0_useFast || t0_useResolve) && io.enable
   private val t0_startPc = Mux(t0_useResolve, io.train.startPc, io.fastTrain.get.bits.startPc)
   private val t0_branch  = Mux(t0_useResolve, io.train.mispredictBranch.bits, io.fastTrain.get.bits.branch)
@@ -132,20 +163,14 @@ class MicroBtb(implicit p: Parameters) extends BasePredictor with HasMicroBtbPar
   private val t0_target      = getEntryTarget(t0_fullTarget)
   private val t0_targetCarry = if (EnableTargetFix) Option(getTargetCarry(t0_startPc, t0_fullTarget)) else None
 
-  /* *** train stage 1 ***
-   * - read entries & if hits entries
-   * - select victim
-   * - generate updated entry
-   * - update entries
-   * - update replacer
-   */
+  /* *** train stage 1 *** */
   t1_fire := RegNext(t0_fire, false.B)
   private val t1_tag         = RegEnable(t0_tag, t0_fire)
   private val t1_actualTaken = RegEnable(t0_actualTaken, t0_fire)
   private val t1_position    = RegEnable(t0_position, t0_fire)
   private val t1_target      = RegEnable(t0_target, t0_fire)
   private val t1_attribute   = RegEnable(t0_attribute, t0_fire)
-  private val t1_targetCarry = t0_targetCarry.map(w => RegEnable(w, t0_fire)) // if (EnableTargetFix)
+  private val t1_targetCarry = t0_targetCarry.map(w => RegEnable(w, t0_fire))
 
   private val t1_hitOH    = VecInit(entries.map(e => e.valid && e.tag === t1_tag)).asUInt
   private val t1_hit      = t1_hitOH.orR
@@ -154,7 +179,6 @@ class MicroBtb(implicit p: Parameters) extends BasePredictor with HasMicroBtbPar
 
   private val t1_updatedEntry = WireDefault(t1_hitEntry)
 
-  // hit states (flags), valid only when t1_hit
   private val t1_hitNotUseful     = t1_hitEntry.usefulCnt.isSaturateNegative
   private val t1_hitPositionSame  = t1_hitEntry.slot1.position === t1_position
   private val t1_hitAttributeSame = t1_hitEntry.slot1.attribute === t1_attribute
@@ -165,18 +189,16 @@ class MicroBtb(implicit p: Parameters) extends BasePredictor with HasMicroBtbPar
     t1_hitEntry.slot2.attribute === t1_attribute &&
     t1_hitEntry.slot2.target === t1_target
 
-  // init a new entry
   private def initEntryIfNotUseful(notUseful: Bool): Unit =
     when(notUseful) {
       t1_updatedEntry.tag := t1_tag
-      t1_updatedEntry.usefulCnt.resetSaturatePositive() // usefulCnt inits at strong positive, in/decrease by policy
-      // slot1
+      t1_updatedEntry.usefulCnt.resetSaturatePositive()
       t1_updatedEntry.slot1.position       := t1_position
       t1_updatedEntry.slot1.attribute      := t1_attribute
       t1_updatedEntry.slot1.target         := t1_target
-      t1_updatedEntry.slot1.isStaticTarget := true.B // inits at true, set to false when we see a different target
+      t1_updatedEntry.slot1.isStaticTarget := true.B
       t1_updatedEntry.slot1.dirCtr         := Mux(t1_attribute.isConditional, 2.U, 3.U)
-      t1_updatedEntry.slot1.targetCarry.foreach(_ := t1_targetCarry.get) // if (EnableTargetFix)
+      t1_updatedEntry.slot1.targetCarry.foreach(_ := t1_targetCarry.get)
       t1_updatedEntry.slot2.valid := false.B
       t1_updatedEntry.slot2.taken := false.B
     }.otherwise {
@@ -185,8 +207,6 @@ class MicroBtb(implicit p: Parameters) extends BasePredictor with HasMicroBtbPar
 
   when(t1_fire) {
     when(!t1_hit) {
-      // not hit
-      // init a new entry if actually taken
       initEntryIfNotUseful(true.B)
     }.elsewhen(t1_hitAttributeSame && t1_hitPositionSame && t1_hitTargetSame) {
       when(t1_actualTaken) {
@@ -207,8 +227,7 @@ class MicroBtb(implicit p: Parameters) extends BasePredictor with HasMicroBtbPar
         }
       }
     }.elsewhen(enableMultiExit.B && t1_actualTaken && t1_position > t1_hitEntry.slot1.position && t1_hitEntry.slot1.attribute.isConditional) {
-      // SEMANTAGE 2-Exit Training: earlier conditional slot1 fell through and a downstream exit at t1_position took!
-      t1_updatedEntry.slot1.dirCtr := Mux(t1_hitEntry.slot1.dirCtr === 0.U, 0.U, t1_hitEntry.slot1.dirCtr - 1.U)
+      t1_updatedEntry.slot1.dirCtr    := Mux(t1_hitEntry.slot1.dirCtr === 0.U, 0.U, t1_hitEntry.slot1.dirCtr - 1.U)
       t1_updatedEntry.slot2.valid     := true.B
       t1_updatedEntry.slot2.taken     := true.B
       t1_updatedEntry.slot2.position  := t1_position
@@ -217,7 +236,6 @@ class MicroBtb(implicit p: Parameters) extends BasePredictor with HasMicroBtbPar
       t1_updatedEntry.slot2.targetCarry.foreach(_ := t1_targetCarry.get)
       t1_updatedEntry.usefulCnt := t1_hitEntry.usefulCnt.getIncrease()
     }.elsewhen(enableMultiExit.B && t1_actualTaken && t1_position < t1_hitEntry.slot1.position && t1_attribute.isConditional) {
-      // SEMANTAGE 2-Exit Promotion: newly taken earlier conditional branch becomes slot1, existing slot1 shifts to slot2!
       t1_updatedEntry.slot2.valid     := true.B
       t1_updatedEntry.slot2.taken     := true.B
       t1_updatedEntry.slot2.position  := t1_hitEntry.slot1.position
@@ -237,7 +255,6 @@ class MicroBtb(implicit p: Parameters) extends BasePredictor with HasMicroBtbPar
         t1_updatedEntry.usefulCnt := t1_hitEntry.usefulCnt.getIncrease()
       }
     }.otherwise {
-      // hit, but attribute/position mismatch, or actually not taken
       initEntryIfNotUseful(t1_hitNotUseful)
       when(!t1_hitTargetSame) {
         t1_updatedEntry.slot1.isStaticTarget := false.B
@@ -245,15 +262,28 @@ class MicroBtb(implicit p: Parameters) extends BasePredictor with HasMicroBtbPar
     }
   }
 
-  // select the entry: if hit, use the hit entry, otherwise use the victim from replacer (first not useful, or Plru)
   t1_allocate := !t1_hit && t1_actualTaken
   private val t1_updateIdx = Mux(t1_hit, t1_hitIdx, replacer.io.victim)
-  // and write back the updated entry
-  when(t1_fire && (t1_hit || t1_allocate)) { // update entry if hit, or alloc entry only for taken branches
+  when(t1_fire && (t1_hit || t1_allocate)) {
     entries(t1_updateIdx) := t1_updatedEntry
   }
 
-  // update replacer
+  // Rev 4.0 1-Cycle IFU Predecode False-Hit Immediate Auto-Repair (rvi_predec_fb.sv):
+  // Immediately invalidate bogus MicroBtb entry on IFU predecode false-hit so it never re-flushes S1!
+  private val enableAutoRepair = bpuParameters.semantageParameters.EnablePredecAutoRepair
+  private val repairTag        = getTag(io.predecFalseHit.bits)
+  private val repairHitOH      = VecInit(entries.map(e => e.valid && e.tag === repairTag)).asUInt
+  when(enableAutoRepair.B && io.enable && io.predecFalseHit.valid && repairHitOH.orR) {
+    for (idx <- 0 until NumEntries) {
+      when(repairHitOH(idx)) {
+        entries(idx).usefulCnt.resetSaturateNegative()
+        entries(idx).slot2.valid := false.B
+        entries(idx).slot2.taken := false.B
+      }
+    }
+  }
+  XSPerfAccumulate("semantage_predec_uftb_auto_repair", enableAutoRepair.B && io.enable && io.predecFalseHit.valid && repairHitOH.orR)
+
   replacer.io.trainTouch.valid := t1_fire
   replacer.io.trainTouch.bits  := t1_updateIdx
 
@@ -267,7 +297,6 @@ class MicroBtb(implicit p: Parameters) extends BasePredictor with HasMicroBtbPar
   XSPerfAccumulate("s1Misses3FallThrough", t1_fire && !t1_hit && !t1_actualTaken)
 
   XSPerfAccumulate("s1InvalidatedEntries", t1_fire && t1_hit && !t1_actualTaken && t1_hitNotUseful)
-
   XSPerfAccumulate("trainHitEntries", t1_fire && t1_hit)
 
   XSPerfAccumulate("allocateNotUseful", t1_fire && t1_allocate && replacer.io.perf.replaceNotUseful)

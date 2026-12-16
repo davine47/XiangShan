@@ -1,0 +1,345 @@
+// Copyright (c) 2025-2026 Wangjie & XiangShan Integration
+// Licensed under Mulan PSL v2.
+
+package xiangshan.frontend.bpu.semantage
+
+import chisel3._
+import chisel3.util._
+import org.chipsalliance.cde.config.Parameters
+import utility.XSError
+import utility.XSPerfAccumulate
+import utility.sram.SRAMTemplate
+import xiangshan.frontend.Pc
+import xiangshan.frontend.bpu.BpuModule
+
+/**
+ * Wangjie Rev 4.0 512-Entry Decoded Trace Cache (tc_512_rvi.sv) + 4.125 KiB SPE Semantic Summary Sideband:
+ * - Organization : 128 Sets x 4 Ways = 512 Trace Lines (3-bit Binary Tree-PLRU replacement)
+ * - Data Array   : Dual 16-uop Power-Gated 1R1W SRAM Sub-Banks (Bank A: 0..15, Bank B: 16..31)
+ *                  512 x 32 uops x 32b = 524,288 bits = 64.000 KiB exact; Bank B `re` power-gated when uopCnt <= 16
+ * - SPE Sideband : 512 x 66b (4.125 KiB) 1R1W SRAM (`u_spe_sideband`) storing `{sltRdMask[31:0], loadRdMask[31:0], call, ret}`
+ *                  for 100% closed-loop SPE provenance coverage on TC-512 hot hits
+ * - Coherency    : 512-bit FF valid array (`validFF[128][4]`) for 1-cycle `FENCE.I` / `SFENCE.VMA` flush +
+ *                  4-bit `flushEpoch` to squash stale in-flight TFB fills + anti-pollution (`uopCnt >= 2 || hasBranch`)
+ */
+class SemantageTraceCache(implicit p: Parameters)
+    extends BpuModule
+    with HasSemantageParameters {
+
+  private class TcTagEntry extends Bundle {
+    val fullTag:     UInt = UInt((VAddrBits - 1).W) // Full halfword-aligned startVAddr[VAddrBits-1:1] (zero VA aliasing)
+    val endOffset:   UInt = UInt(CfiPositionWidth.W)
+    val taken:       Bool = Bool()
+    val fsIsOff:     Bool = Bool()
+    val uopCntM1:    UInt = UInt(5.W) // 0..31 -> 1..32 uops
+    val hasBr:       Bool = Bool()
+    val epoch:       UInt = UInt(TcEpochWidth.W)
+  }
+
+  private class TcDataBankEntry extends Bundle {
+    val uops: Vec[UInt] = Vec(TcBankUops, UInt(32.W))
+  }
+
+  private class TcSpeSidebandEntry extends Bundle {
+    val summary: UInt = UInt(TcSpeSumWidth.W) // 66 bits: {sltRdMask[31:0], loadRdMask[31:0], callValid, retValid}
+  }
+
+  class SemantageTraceCacheIO extends Bundle {
+    val enable:      Bool = Input(Bool())
+    val coherencyFlush: Bool = Input(Bool()) // 1-cycle FENCE.I or SFENCE.VMA / SATP coherency flush
+
+    // S0 Lookup Request (from IFU S0 single-block aligned fetch)
+    val s0_reqValid:  Bool = Input(Bool())
+    val s0_stall:     Bool = Input(Bool())
+    val s0_flush:     Bool = Input(Bool())
+    val s0_startPc:   Pc   = Input(Pc())
+    val s0_endOffset: UInt = Input(UInt(CfiPositionWidth.W))
+    val s0_taken:     Bool = Input(Bool())
+    val s0_fsIsOff:   Bool = Input(Bool())
+
+    // S1 & S2 Stall/Flush synchronization with IFU pipeline
+    val s1_fire:      Bool = Input(Bool())
+    val s1_flush:     Bool = Input(Bool())
+    val s2_fire:      Bool = Input(Bool())
+    val s2_flush:     Bool = Input(Bool())
+
+    // S2 Trace Cache Hot-Path Output (aligned with IFU S2)
+    val s2_respValid:   Bool                  = Output(Bool())
+    val s2_hit:         Bool                  = Output(Bool())
+    val s2_bankBActive: Bool                  = Output(Bool())
+    val s2_uopCntM1:    UInt                  = Output(UInt(5.W))
+    val s2_uops:        Vec[UInt]             = Output(Vec(TcMaxUops, UInt(32.W)))
+    val s2_speSummary:  SemantageTcSpeSummary = Output(new SemantageTcSpeSummary)
+    val s1_grantPf:     Bool                  = Output(Bool())
+
+    // TFB (Trace Fill Buffer) Commit from IFU S2 Clean Cold-Decoded Block
+    val fillValid:      Bool         = Input(Bool())
+    val fillStartPc:    Pc           = Input(Pc())
+    val fillEndOffset:  UInt         = Input(UInt(CfiPositionWidth.W))
+    val fillTaken:      Bool         = Input(Bool())
+    val fillFsIsOff:    Bool         = Input(Bool())
+    val fillUopCnt:     UInt         = Input(UInt(6.W)) // 1..32
+    val fillHasBranch:  Bool         = Input(Bool())
+    val fillUops:       Vec[UInt]    = Input(Vec(TcMaxUops, UInt(32.W)))
+    val fillSpeSummary: UInt         = Input(UInt(TcSpeSumWidth.W))
+  }
+
+  val io: SemantageTraceCacheIO = IO(new SemantageTraceCacheIO)
+
+  private def calcSet(pc: Pc): UInt = {
+    val pcW = pc.toUInt(VAddrBits - 1, 2)
+    pcW(TcSetBits - 1, 0) ^ pcW(2 * TcSetBits - 1, TcSetBits)
+  }
+  private def calcFullTag(pc: Pc): UInt = pc.toUInt(VAddrBits - 1, 1)
+
+  // 3-bit Binary Tree-PLRU update & victim decode (matching tc_512_rvi.sv)
+  private def plruUpdate(cur: UInt, way: UInt): UInt = {
+    val b0 = Mux(way(1), false.B, true.B)
+    val b1 = Mux(!way(1), !way(0), cur(1))
+    val b2 = Mux(way(1), !way(0), cur(2))
+    Cat(b2, b1, b0)
+  }
+
+  private def plruVictim(cur: UInt, validWay: UInt): UInt = {
+    MuxCase(
+      Mux(!cur(0), Mux(cur(1), 1.U(2.W), 0.U(2.W)), Mux(cur(2), 3.U(2.W), 2.U(2.W))),
+      Seq(
+        (!validWay(0)) -> 0.U(2.W),
+        (!validWay(1)) -> 1.U(2.W),
+        (!validWay(2)) -> 2.U(2.W),
+        (!validWay(3)) -> 3.U(2.W)
+      )
+    )
+  }
+
+  // 512-bit FF valid vector + 3-bit Tree-PLRU + 4-bit FENCE.I flush_epoch
+  private val validFF    = RegInit(VecInit.fill(TcSets)(0.U(TcWays.W)))
+  private val plruFF     = RegInit(VecInit.fill(TcSets)(0.U(3.W)))
+  private val flushEpoch = RegInit(0.U(TcEpochWidth.W))
+
+  // 4-Way 128-Set 1R1W Tag SRAM
+  private val tagSram = Module(new SRAMTemplate(
+    new TcTagEntry,
+    set = TcSets,
+    way = TcWays,
+    singlePort = false,
+    shouldReset = true,
+    holdRead = true,
+    bypassWrite = true,
+    hasMbist = hasMbist,
+    hasSramCtl = hasSramCtl,
+    suffix = Option("semantage_tc512_tag")
+  ))
+
+  // Dual 16-Uop Power-Gated Data SRAM Sub-Banks (512 x 512b x 2 = 64.000 KiB exact)
+  private val dataBankA = Module(new SRAMTemplate(
+    new TcDataBankEntry,
+    set = TcSets * TcWays,
+    way = 1,
+    singlePort = false,
+    shouldReset = false,
+    holdRead = true,
+    bypassWrite = true,
+    hasMbist = hasMbist,
+    hasSramCtl = hasSramCtl,
+    suffix = Option("semantage_tc512_bank_a")
+  ))
+
+  private val dataBankB = Module(new SRAMTemplate(
+    new TcDataBankEntry,
+    set = TcSets * TcWays,
+    way = 1,
+    singlePort = false,
+    shouldReset = false,
+    holdRead = true,
+    bypassWrite = true,
+    hasMbist = hasMbist,
+    hasSramCtl = hasSramCtl,
+    suffix = Option("semantage_tc512_bank_b")
+  ))
+
+  // 512 x 66b (4.125 KiB) SPE Semantic Summary Sideband 1R1W SRAM
+  private val speSideband = Module(new SRAMTemplate(
+    new TcSpeSidebandEntry,
+    set = TcSets * TcWays,
+    way = 1,
+    singlePort = false,
+    shouldReset = false,
+    holdRead = true,
+    bypassWrite = true,
+    hasMbist = hasMbist,
+    hasSramCtl = hasSramCtl,
+    suffix = Option("semantage_tc512_spe_sideband")
+  ))
+
+  private val sramReady = tagSram.io.resetDone
+
+  /* --------------------------------------------------------------------------------------------------------------
+     1. Stage 0: Tag SRAM Read + Capture Start Epoch for TFB
+     -------------------------------------------------------------------------------------------------------------- */
+  private val s0_doRead = io.enable && sramReady && io.s0_reqValid && !io.s0_stall && !io.s0_flush && !io.coherencyFlush
+  private val s0_set    = calcSet(io.s0_startPc)
+  tagSram.io.r.apply(s0_doRead, s0_set)
+
+  private val s1_validQ     = RegInit(false.B)
+  private val s1_setQ       = RegEnable(s0_set, s0_doRead)
+  private val s1_startPcQ   = RegEnable(io.s0_startPc, s0_doRead)
+  private val s1_fullTagQ   = RegEnable(calcFullTag(io.s0_startPc), s0_doRead)
+  private val s1_endOffsetQ = RegEnable(io.s0_endOffset, s0_doRead)
+  private val s1_takenQ     = RegEnable(io.s0_taken, s0_doRead)
+  private val s1_fsIsOffQ   = RegEnable(io.s0_fsIsOff, s0_doRead)
+  private val s1_startEpoch = RegEnable(flushEpoch, s0_doRead)
+
+  when(io.coherencyFlush || io.s1_flush) {
+    s1_validQ := false.B
+  }.elsewhen(s0_doRead) {
+    s1_validQ := true.B
+  }.elsewhen(io.s1_fire) {
+    s1_validQ := false.B
+  }
+
+  /* --------------------------------------------------------------------------------------------------------------
+     2. Stage 1: 4-Way Tag + Boundary + Epoch Compare & Power-Gated Data Bank A/B + SPE Sideband Read
+     -------------------------------------------------------------------------------------------------------------- */
+  private val s1_tags     = tagSram.io.r.resp.data
+  private val s1_validVec = validFF(s1_setQ)
+
+  private val s1_wayHits = VecInit((0 until TcWays).map { w =>
+    s1_validQ && !io.coherencyFlush &&
+    s1_validVec(w) &&
+    (s1_tags(w).epoch === flushEpoch) &&
+    (s1_tags(w).fullTag === s1_fullTagQ) &&
+    (s1_tags(w).endOffset === s1_endOffsetQ) &&
+    (s1_tags(w).taken === s1_takenQ) &&
+    (s1_tags(w).fsIsOff === s1_fsIsOffQ)
+  })
+
+  private val s1_anyHit    = s1_wayHits.asUInt.orR
+  private val s1_hitWayOH  = PriorityEncoderOH(s1_wayHits)
+  private val s1_hitWay    = OHToUInt(s1_hitWayOH)
+  private val s1_hitEntry  = Mux1H(s1_hitWayOH, s1_tags)
+  private val s1_uopCntM1  = s1_hitEntry.uopCntM1
+  private val s1_needBankB = s1_anyHit && s1_uopCntM1(4) // Power-gate Bank B when uopCnt <= 16!
+  private val s1_lineAddr  = Cat(s1_setQ, s1_hitWay)
+
+  private val s1_dataReadEn = s1_anyHit && io.s1_fire && !io.s1_flush && !io.coherencyFlush
+  dataBankA.io.r.apply(s1_dataReadEn, s1_lineAddr)
+  dataBankB.io.r.apply(s1_dataReadEn && s1_needBankB, s1_lineAddr)
+  speSideband.io.r.apply(s1_dataReadEn, s1_lineAddr)
+
+  io.s1_grantPf := io.enable && (!s1_validQ || s1_anyHit) && !io.coherencyFlush
+
+  /* --------------------------------------------------------------------------------------------------------------
+     3. Stage 2: Deliver Pre-Expanded 32-bit RVI Uops + 66-bit Closed-Loop SPE Summary Sideband
+     -------------------------------------------------------------------------------------------------------------- */
+  private val s2_validQ     = RegInit(false.B)
+  private val s2_hitQ       = RegInit(false.B)
+  private val s2_bankBEnQ   = RegInit(false.B)
+  private val s2_uopCntM1Q  = RegInit(0.U(5.W))
+  private val s2_startPcQ   = RegInit(0.U.asTypeOf(Pc()))
+  private val s2_startEpoch = RegInit(0.U(TcEpochWidth.W))
+
+  when(io.coherencyFlush || io.s2_flush) {
+    s2_validQ := false.B
+    s2_hitQ   := false.B
+  }.elsewhen(io.s1_fire && !io.s1_flush) {
+    s2_validQ     := s1_validQ
+    s2_hitQ       := s1_anyHit
+    s2_bankBEnQ   := s1_needBankB
+    s2_uopCntM1Q  := s1_uopCntM1
+    s2_startPcQ   := s1_startPcQ
+    s2_startEpoch := s1_startEpoch
+  }.elsewhen(io.s2_fire) {
+    s2_validQ := false.B
+    s2_hitQ   := false.B
+  }
+
+  private val s2_hitOut  = io.enable && s2_validQ && s2_hitQ && !io.coherencyFlush
+  private val s2_bankA   = dataBankA.io.r.resp.data(0).uops
+  private val s2_bankB   = dataBankB.io.r.resp.data(0).uops
+  private val s2_speBits = speSideband.io.r.resp.data(0).summary
+
+  io.s2_respValid   := io.enable && s2_validQ && !io.coherencyFlush
+  io.s2_hit         := s2_hitOut
+  io.s2_bankBActive := s2_hitOut && s2_bankBEnQ
+  io.s2_uopCntM1    := s2_uopCntM1Q
+
+  for (k <- 0 until TcBankUops) {
+    io.s2_uops(k)              := Mux(s2_hitOut, s2_bankA(k), 0.U)
+    io.s2_uops(TcBankUops + k) := Mux(s2_hitOut && s2_bankBEnQ, s2_bankB(k), 0.U)
+  }
+
+  io.s2_speSummary.valid      := s2_hitOut
+  io.s2_speSummary.blockStart := s2_startPcQ
+  io.s2_speSummary.sltRdMask  := Mux(s2_hitOut, s2_speBits(65, 34), 0.U)
+  io.s2_speSummary.loadRdMask := Mux(s2_hitOut, s2_speBits(33, 2), 0.U)
+  io.s2_speSummary.callValid  := s2_hitOut && s2_speBits(1)
+  io.s2_speSummary.retValid   := s2_hitOut && s2_speBits(0)
+
+  /* --------------------------------------------------------------------------------------------------------------
+     4. TFB Commit & 1-Cycle FENCE.I / SFENCE.VMA Coherency Flush
+     -------------------------------------------------------------------------------------------------------------- */
+  private val fillEpochOk  = (s2_startEpoch === flushEpoch) && !io.coherencyFlush
+  // Anti-pollution: require >= 2 uops or at least one branch in the trace, and valid count within 1..32
+  private val fillCountOk  = (io.fillUopCnt >= 1.U) && (io.fillUopCnt <= TcMaxUops.U)
+  private val fillAntiPoll = (io.fillUopCnt >= 2.U) || io.fillHasBranch
+  private val fillDoWrite  = io.enable && sramReady && io.fillValid && !s2_hitOut && fillEpochOk && fillCountOk && fillAntiPoll
+  private val fillSquashed = io.enable && io.fillValid && !s2_hitOut && !fillEpochOk
+
+  private val fillSet          = calcSet(io.fillStartPc)
+  private val s1SameSetHit     = s1_validQ && s1_anyHit && io.s1_fire && !io.s1_flush && (fillSet === s1_setQ)
+  private val effPlruForVictim = Mux(s1SameSetHit, plruUpdate(plruFF(fillSet), s1_hitWay), plruFF(fillSet))
+  private val fillVictimWay    = plruVictim(effPlruForVictim, validFF(fillSet))
+  private val fillLineAddr     = Cat(fillSet, fillVictimWay)
+  private val fillCntM1        = (io.fillUopCnt - 1.U)(4, 0)
+
+  private val fillTagEntry = Wire(new TcTagEntry)
+  fillTagEntry.fullTag   := calcFullTag(io.fillStartPc)
+  fillTagEntry.endOffset := io.fillEndOffset
+  fillTagEntry.taken     := io.fillTaken
+  fillTagEntry.fsIsOff   := io.fillFsIsOff
+  fillTagEntry.uopCntM1  := fillCntM1
+  fillTagEntry.hasBr     := io.fillHasBranch
+  fillTagEntry.epoch     := flushEpoch
+
+  private val fillBankAEntry = Wire(new TcDataBankEntry)
+  private val fillBankBEntry = Wire(new TcDataBankEntry)
+  for (k <- 0 until TcBankUops) {
+    fillBankAEntry.uops(k) := io.fillUops(k)
+    fillBankBEntry.uops(k) := io.fillUops(TcBankUops + k)
+  }
+
+  private val fillSpeEntry = Wire(new TcSpeSidebandEntry)
+  fillSpeEntry.summary := io.fillSpeSummary
+
+  tagSram.io.w.apply(fillDoWrite, fillTagEntry, fillSet, UIntToOH(fillVictimWay, TcWays))
+  dataBankA.io.w.apply(fillDoWrite, fillBankAEntry, fillLineAddr, 1.U(1.W))
+  dataBankB.io.w.apply(fillDoWrite && fillCntM1(4), fillBankBEntry, fillLineAddr, 1.U(1.W))
+  speSideband.io.w.apply(fillDoWrite, fillSpeEntry, fillLineAddr, 1.U(1.W))
+
+  when(io.coherencyFlush) {
+    validFF.foreach(_ := 0.U)
+    flushEpoch := flushEpoch + 1.U
+  }.otherwise {
+    when(s1_validQ && s1_anyHit && io.s1_fire && !io.s1_flush) {
+      plruFF(s1_setQ) := plruUpdate(plruFF(s1_setQ), s1_hitWay)
+    }
+    when(fillDoWrite) {
+      validFF(fillSet) := validFF(fillSet) | UIntToOH(fillVictimWay, TcWays)
+      plruFF(fillSet)  := plruUpdate(effPlruForVictim, fillVictimWay)
+    }
+  }
+
+  XSError(s1_validQ && PopCount(s1_wayHits) > 1.U, "SemantageTraceCache multi-way hit!")
+
+  /* *** Performance Telemetry (matching tc_512_rvi.sv) *** */
+  private val s2_counted = io.s2_respValid && io.s2_fire && !io.s2_flush
+  XSPerfAccumulate("semantage_tc_lookup", s2_counted)
+  XSPerfAccumulate("semantage_tc_hit", s2_counted && io.s2_hit)
+  XSPerfAccumulate("semantage_tc_miss", s2_counted && !io.s2_hit)
+  XSPerfAccumulate("semantage_tc_bank_b_active", s2_counted && io.s2_bankBActive)
+  XSPerfAccumulate("semantage_tc_spe_sideband_hit", s2_counted && io.s2_speSummary.valid)
+  XSPerfAccumulate("semantage_tc_tfb_commit", fillDoWrite)
+  XSPerfAccumulate("semantage_tc_tfb_squash", fillSquashed)
+  XSPerfAccumulate("semantage_tc_fence_flush", io.coherencyFlush)
+}

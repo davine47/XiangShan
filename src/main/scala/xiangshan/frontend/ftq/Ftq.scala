@@ -231,6 +231,7 @@ class Ftq(implicit p: Parameters) extends FtqModule
 
     slotTrajQueue(predictionPtr.value).condSlotMask      := prediction.bits.condSlotMask
     slotTrajQueue(predictionPtr.value).predDirMask       := prediction.bits.predDirMask
+    slotTrajQueue(predictionPtr.value).callSlotMask      := prediction.bits.callSlotMask
     slotTrajQueue(predictionPtr.value).sealPosition      := prediction.bits.endPosition
     slotTrajQueue(predictionPtr.value).s3Confirmed       := prediction.bits.s3Override
     slotTrajQueue(predictionPtr.value).partialRolledBack := false.B
@@ -273,7 +274,8 @@ class Ftq(implicit p: Parameters) extends FtqModule
   // Interaction with ICache and IFU
   // --------------------------------------------------------------------------------
   // prefetch
-  prefetchQueue.io.flush := redirect.valid
+  prefetchQueue.io.flush     := redirect.valid
+  prefetchQueue.io.tcGrantPf := io.fromIfu.tcFeedback.grantPf
   (prefetchQueue.io.enqFromSw zip io.softPrefetch).foreach { case (qPort, ioPort) =>
     // qPort.ready is ignored, because we don't want to back-pressure load unit
     // any extra softPrefetch requests that out of prefetchQueue capacity is silently dropped
@@ -281,19 +283,21 @@ class Ftq(implicit p: Parameters) extends FtqModule
     qPort.bits  := ioPort.bits // NOTE this ":=" is overloaded, we cannot use qPort := ioPort on a whole
   }
 
-  // SEMANTAGE Macro-Twig Shadow Prefetcher anchor & emission wiring
+  // SEMANTAGE Rev 4.0 Mode C Macro-Twig Shadow Prefetcher anchor, TC-512 adaptive ITLB gate & emission wiring
   private val predQuadDirMask = VecInit((0 until 4).map { g =>
     val lo = (g * FetchBlockInstNum) / 4
     val hi = ((g + 1) * FetchBlockInstNum) / 4 - 1
     prediction.bits.predDirMask(hi, lo).orR
   }).asUInt
-  shadowPrefetcher.io.enable         := frontendParameters.bpuParameters.semantageParameters.EnableShadowPrefetcher.B
-  shadowPrefetcher.io.flushRedirect  := redirect.valid
-  shadowPrefetcher.io.anchor.valid   := (prediction.fire || bpuS2Redirect || bpuS3Redirect) && !redirect.valid
-  shadowPrefetcher.io.anchor.startPc := prediction.bits.startPc
-  shadowPrefetcher.io.anchor.target  := prediction.bits.target
-  shadowPrefetcher.io.anchor.taken   := prediction.bits.taken
-  shadowPrefetcher.io.anchor.dirMask := predQuadDirMask
+  shadowPrefetcher.io.enable            := frontendParameters.bpuParameters.semantageParameters.EnableShadowPrefetcher.B
+  shadowPrefetcher.io.flushRedirect     := redirect.valid
+  shadowPrefetcher.io.tcFeedback        := io.fromIfu.tcFeedback
+  shadowPrefetcher.io.anchor.valid      := (prediction.fire || bpuS2Redirect || bpuS3Redirect) && !redirect.valid
+  shadowPrefetcher.io.anchor.isOverride := bpuS2Redirect || bpuS3Redirect
+  shadowPrefetcher.io.anchor.startPc    := prediction.bits.startPc
+  shadowPrefetcher.io.anchor.target     := prediction.bits.target
+  shadowPrefetcher.io.anchor.taken      := prediction.bits.taken
+  shadowPrefetcher.io.anchor.dirMask    := predQuadDirMask
 
   prefetchQueue.io.enqFromShadow.valid       := shadowPrefetcher.io.prefetchReq.valid && !redirect.valid
   prefetchQueue.io.enqFromShadow.bits.vAddr  := shadowPrefetcher.io.prefetchReq.bits.vAddr
@@ -409,7 +413,7 @@ class Ftq(implicit p: Parameters) extends FtqModule
   // Redirect from backend and IFU
   // --------------------------------------------------------------------------------
 
-  // SEMANTAGE Intra-Block Slot-Level Partial Rollback on Backend Branch Misprediction
+  // SEMANTAGE Intra-Block Slot-Level Partial Rollback on Backend Branch Misprediction (with NOS CRCU v2 Prefix-CALL Replay)
   private val redFtqIdx = backendRedirect.bits.ftqIdx.value
   private val redSlotPos = getAlignedPosition(
     GuardedPcInit(backendRedirect.bits.pc),
@@ -418,8 +422,12 @@ class Ftq(implicit p: Parameters) extends FtqModule
   private val redLowerSlotMask =
     Mux(redSlotPos === 0.U, 0.U(FetchBlockInstNum.W), UIntToMask(redSlotPos, FetchBlockInstNum))
   private val redPreservedSlots = slotTrajQueue(redFtqIdx).condSlotMask & redLowerSlotMask
+  private val redPreservedCalls = slotTrajQueue(redFtqIdx).callSlotMask & redLowerSlotMask
+  private val redFirstCallPos   = PriorityEncoder(redPreservedCalls)
+  private val redCallBrPc       = getCfiPcFromPosition(entryQueue(redFtqIdx).startPc, redFirstCallPos).unGuard
   private val redDoPartialRollback =
-    backendRedirect.valid && backendRedirect.bits.isMisPred && enableFtqPartialRollback && redPreservedSlots.orR
+    backendRedirect.valid && backendRedirect.bits.isMisPred && enableFtqPartialRollback &&
+      (redPreservedSlots.orR || redPreservedCalls.orR)
 
   when(redDoPartialRollback) {
     val redPosOH = UIntToOH(redSlotPos, FetchBlockInstNum)
@@ -428,6 +436,12 @@ class Ftq(implicit p: Parameters) extends FtqModule
       Mux(backendRedirect.bits.attribute.isConditional, redPosOH, 0.U)
     slotTrajQueue(redFtqIdx).predDirMask := (slotTrajQueue(redFtqIdx).predDirMask & redLowerSlotMask) |
       Mux(backendRedirect.bits.taken && backendRedirect.bits.attribute.isConditional, redPosOH, 0.U)
+    slotTrajQueue(redFtqIdx).callSlotMask := (slotTrajQueue(redFtqIdx).callSlotMask & redLowerSlotMask) |
+      Mux(
+        backendRedirect.bits.taken && backendRedirect.bits.attribute.hasPush && !backendRedirect.bits.attribute.hasPop,
+        redPosOH,
+        0.U
+      )
     slotTrajQueue(redFtqIdx).partialRolledBack := true.B
   }
 
@@ -444,6 +458,10 @@ class Ftq(implicit p: Parameters) extends FtqModule
   // TODO: only valid should be needed
   io.toIfu.redirect.bits := DontCare
 
+  private val isPredecFalseHit =
+    ifuRedirect.valid && !backendRedirect.valid && !ifuRedirect.bits.taken &&
+      entryQueue(ifuRedirect.bits.ftqIdx.value).taken
+
   io.toBpu.redirect.valid          := redirect.valid
   io.toBpu.redirect.bits.cfiPc     := getCfiPcFromOffset(GuardedPcInit(redirect.bits.pc), redirect.bits.ftqOffset)
   io.toBpu.redirect.bits.target    := redirect.bits.target
@@ -451,6 +469,11 @@ class Ftq(implicit p: Parameters) extends FtqModule
   io.toBpu.redirect.bits.attribute := redirect.bits.attribute
   io.toBpu.redirect.bits.meta      := RegNext(metaQueueRedirect(redirectFtqIdxInAdvance.value))
   io.toBpu.redirectFromIFU         := ifuRedirect.valid
+  io.toBpu.predecFalseHit.valid    := isPredecFalseHit
+  io.toBpu.predecFalseHit.bits     := entryQueue(ifuRedirect.bits.ftqIdx.value).startPc.unGuard
+  io.toBpu.partialRollbackHasCall  := redDoPartialRollback && redPreservedCalls.orR
+  io.toBpu.partialCallBrPc         := redCallBrPc
+  io.toBpu.partialCallRetPc        := PcInit(redCallBrPc.toUInt + 4.U)
 
   resolveQueue.io.backendRedirect    := backendRedirect.valid
   resolveQueue.io.backendRedirectPtr := backendRedirect.bits.ftqIdx
@@ -497,25 +520,7 @@ class Ftq(implicit p: Parameters) extends FtqModule
       isCond && b.bits.taken && (b.bits.cfiPosition(CfiPositionWidth - 1, CfiPositionWidth - 2) === g.U)
     }).asUInt.orR
   }).asUInt
-
-  shadowPrefetcher.io.train.valid     := resolveQueue.io.bpuTrain.fire && !shadowTrainNeedFlush
-  shadowPrefetcher.io.train.startPc   := resolveQueue.io.bpuTrain.bits.startPc
-  shadowPrefetcher.io.train.nextPc    := Mux(
-    shadowTrainHasTaken,
-    shadowTrainTakenBr.target,
-    PcInit(resolveQueue.io.bpuTrain.bits.startPc.toUInt + (FetchBlockInstNum * 2).U)
-  )
-  shadowPrefetcher.io.train.condCount := Mux(shadowTrainCondCnt > 3.U, 3.U(2.W), shadowTrainCondCnt(1, 0))
-  shadowPrefetcher.io.train.dirMask   := shadowTrainQuadDir
-  shadowPrefetcher.io.train.exitType  := Mux(
-    !shadowTrainHasTaken,
-    0.U(2.W),
-    Mux(
-      shadowTrainTakenBr.attribute.isConditional,
-      1.U(2.W),
-      Mux(shadowTrainTakenBr.attribute.isDirect, 2.U(2.W), 3.U(2.W))
-    )
-  )
+  private val shadowResolveTrainValid = resolveQueue.io.bpuTrain.fire && !shadowTrainNeedFlush
 
   when(flushTrainCache) {
     trainCache.valid := false.B
@@ -550,6 +555,7 @@ class Ftq(implicit p: Parameters) extends FtqModule
 
   io.toBpu.train.valid := trainCache.valid && !flushTrainCache
   io.toBpu.train.bits  := trainCache.bits
+  io.toBpu.trainFtqIdx := trainIndexCache.value
 
   // default next state receives s3 prediction meta
   perfQueue := s3PerfQueue
@@ -597,7 +603,7 @@ class Ftq(implicit p: Parameters) extends FtqModule
   }
 
   // --------------------------------------------------------------------------------
-  // Commit and train BPU
+  // Commit and train BPU & Mode C Shadow Prefetcher Full-Edge Graph Learning
   // --------------------------------------------------------------------------------
 
   // Backend may send commit for on entry multiple times, but the entry is actually committed when it is committed for
@@ -618,6 +624,63 @@ class Ftq(implicit p: Parameters) extends FtqModule
 
   io.toBpu.commit.valid     := commit
   io.toBpu.commit.bits.meta := metaQueueCommit(commitPtr(0).value)
+
+  // Mode C DirectSynapse + LeanFork Topology Learning:
+  // Priority 1: ResolveQueue branch train; Priority 2: Architectural commitPtr(0)->commitPtr(1) transition
+  // (captures CALL, JAL, RET, and 64B sequential cross-line transitions filtered out by ResolveQueue)
+  private val shadowCommitTrainValid = commit && (bpuPtr(0) > commitPtr(1)) && !redirect.valid
+  private val shadowCommitTraj       = slotTrajQueue(commitPtr(0).value)
+  private val shadowCommitCondCnt    = PopCount(shadowCommitTraj.condSlotMask)
+  private val shadowCommitQuadDir = VecInit((0 until 4).map { g =>
+    val lo = (g * FetchBlockInstNum) / 4
+    val hi = ((g + 1) * FetchBlockInstNum) / 4 - 1
+    shadowCommitTraj.predDirMask(hi, lo).orR
+  }).asUInt
+  private val shadowCommitAttr = metaQueueCommit(commitPtr(0).value).attribute
+  private val shadowCommitExitType = Mux(
+    !entryQueue(commitPtr(0).value).taken,
+    0.U(2.W),
+    Mux(
+      shadowCommitAttr.isConditional,
+      1.U(2.W),
+      Mux(shadowCommitAttr.isDirect, 2.U(2.W), 3.U(2.W))
+    )
+  )
+
+  shadowPrefetcher.io.train.valid := shadowResolveTrainValid || shadowCommitTrainValid
+  shadowPrefetcher.io.train.startPc := Mux(
+    shadowResolveTrainValid,
+    resolveQueue.io.bpuTrain.bits.startPc,
+    entryQueue(commitPtr(0).value).startPc.unGuard
+  )
+  shadowPrefetcher.io.train.nextPc := Mux(
+    shadowResolveTrainValid,
+    Mux(
+      shadowTrainHasTaken,
+      shadowTrainTakenBr.target,
+      PcInit(resolveQueue.io.bpuTrain.bits.startPc.toUInt + (FetchBlockInstNum * 2).U)
+    ),
+    entryQueue(commitPtr(1).value).startPc.unGuard
+  )
+  shadowPrefetcher.io.train.condCount := Mux(
+    shadowResolveTrainValid,
+    Mux(shadowTrainCondCnt > 3.U, 3.U(2.W), shadowTrainCondCnt(1, 0)),
+    Mux(shadowCommitCondCnt > 3.U, 3.U(2.W), shadowCommitCondCnt(1, 0))
+  )
+  shadowPrefetcher.io.train.dirMask := Mux(shadowResolveTrainValid, shadowTrainQuadDir, shadowCommitQuadDir)
+  shadowPrefetcher.io.train.exitType := Mux(
+    shadowResolveTrainValid,
+    Mux(
+      !shadowTrainHasTaken,
+      0.U(2.W),
+      Mux(
+        shadowTrainTakenBr.attribute.isConditional,
+        1.U(2.W),
+        Mux(shadowTrainTakenBr.attribute.isDirect, 2.U(2.W), 3.U(2.W))
+      )
+    ),
+    shadowCommitExitType
+  )
 
   // --------------------------------------------------------------------------------
   // Performance monitoring

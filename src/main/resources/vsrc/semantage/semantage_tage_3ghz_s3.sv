@@ -385,7 +385,7 @@ module semantage_tage_3ghz_s3
         if (!slot_found && s2_mftb_resp_i.exits[e].valid &&
             (s2_mftb_resp_i.exits[e].dir_mask == sealed_mask)) begin
           slot_found = 1'b1;
-          if (s2_mftb_resp_i.exits[e].is_ret)
+          if (s2_mftb_resp_i.exits[e].is_ret && !s2_mftb_resp_i.exits[e].is_call_ret_fold)
             resolved_tgt = s2_mftb_resp_i.ras_pred_pc;
           else if (s2_mftb_resp_i.exits[e].is_ind && s2_mftb_resp_i.ittg_hit)
             resolved_tgt = s2_mftb_resp_i.ittg_pred_pc;

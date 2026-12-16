@@ -58,7 +58,8 @@ module semantage_uftb_s1
         if (table_q[s0_set][w].valid && (table_q[s0_set][w].tag == s0_tag)) begin
           logic        slot_found;
           logic [63:0] sel_tgt;
-          logic        sel_ret, sel_ind;
+          logic        sel_ret, sel_ind, sel_fold;
+          ras_op_e     sel_ras_op;
 
           s0_resp.hit      = 1'b1;
           s0_resp.n_cond   = table_q[s0_set][w].n_cond;
@@ -68,6 +69,8 @@ module semantage_uftb_s1
           sel_tgt    = req_pc_i + 64'd24;
           sel_ret    = 1'b0;
           sel_ind    = 1'b0;
+          sel_fold   = 1'b0;
+          sel_ras_op = RAS_OP_NONE;
 
           for (int unsigned e = 0; e < FE_FTB_EXITS; e++) begin
             if (!slot_found && table_q[s0_set][w].exits[e].valid &&
@@ -76,17 +79,24 @@ module semantage_uftb_s1
               sel_tgt    = table_q[s0_set][w].exits[e].next_pc;
               sel_ret    = table_q[s0_set][w].exits[e].is_ret;
               sel_ind    = table_q[s0_set][w].exits[e].is_ind;
+              sel_fold   = table_q[s0_set][w].exits[e].is_call_ret_fold;
+              sel_ras_op = table_q[s0_set][w].exits[e].ras_op;
             end
           end
           if (!slot_found && table_q[s0_set][w].exits[0].valid) begin
-            sel_tgt = table_q[s0_set][w].exits[0].next_pc;
-            sel_ret = table_q[s0_set][w].exits[0].is_ret;
-            sel_ind = table_q[s0_set][w].exits[0].is_ind;
+            sel_tgt    = table_q[s0_set][w].exits[0].next_pc;
+            sel_ret    = table_q[s0_set][w].exits[0].is_ret;
+            sel_ind    = table_q[s0_set][w].exits[0].is_ind;
+            sel_fold   = table_q[s0_set][w].exits[0].is_call_ret_fold;
+            sel_ras_op = table_q[s0_set][w].exits[0].ras_op;
           end
 
-          s0_resp.is_ret  = sel_ret;
-          s0_resp.is_ind  = sel_ind;
-          s0_resp.next_pc = sel_ret ? ras_top_pc_i : sel_tgt;
+          s0_resp.is_ret           = sel_ret;
+          s0_resp.is_ind           = sel_ind;
+          s0_resp.is_call_ret_fold = sel_fold;
+          s0_resp.ras_op           = sel_ras_op;
+          // 2-Taken CALL->RET fold uses static ret_pc stored in FTB, skipping stale RAS TOS
+          s0_resp.next_pc          = (sel_ret && !sel_fold) ? ras_top_pc_i : sel_tgt;
         end
       end
     end

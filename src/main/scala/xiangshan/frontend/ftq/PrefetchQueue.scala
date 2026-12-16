@@ -58,8 +58,9 @@ class PrefetchQueue(implicit p: Parameters) extends FtqModule
     def enqFromSw:     Seq[DecoupledIO[Enqueue]] = enq.slice(0, EnqueueSwNum)
     def enqFromShadow: DecoupledIO[Enqueue]      = enq(EnqueueSwNum)
 
-    val flush: Bool = Input(Bool())
-    val fdip:  Fdip = Input(new Fdip)
+    val flush:     Bool = Input(Bool())
+    val tcGrantPf: Bool = Input(Bool())
+    val fdip:      Fdip = Input(new Fdip)
 
     // dequeue, directly to ICache
     val deq: DecoupledIO[Dequeue] = DecoupledIO(new Dequeue)
@@ -147,18 +148,26 @@ class PrefetchQueue(implicit p: Parameters) extends FtqModule
 
   private val mixedPrefetch = PrefetchGroup(VecInit(fdipPrefetch.req.head, queuedPrefetch.req.head), "mixed")
 
+  // Rev 4.0 Mode C L1I Prefetch Arbitration:
+  // Interleave queued Mode C Shadow Prefetcher cleanly whenever FDIP has >= 3 blocks of runway
+  // (or TC-512 hit yields fetch port via tcGrantPf) without ever delaying near-term FDIP (distance < 3)
+  private val shadowTurnToggle = RegInit(false.B)
+  when(io.deq.fire) {
+    shadowTurnToggle := !shadowTurnToggle
+  }
+  private val allowQueuedInterleave = !fdipPrefetch.has1 ||
+    (io.fdip.distance > PreferFdipDistance.U) ||
+    (io.fdip.distance >= 3.U && (io.tcGrantPf || shadowTurnToggle))
+
   // select prefetch source:
   private val selectedPrefetch = MuxCase(
     // fallback to 1-fdip
     fdipPrefetch,
     Seq(
       // 2-fdip > mixed 2-prefetch
-      fdipPrefetch.has2  -> fdipPrefetch,
+      (fdipPrefetch.has2 && !(queuedPrefetch.has1 && allowQueuedInterleave && shadowTurnToggle)) -> fdipPrefetch,
       mixedPrefetch.has2 -> mixedPrefetch,
-      // uses queued (1 or 2) when it's available and fdip unavailable or running too far
-      (queuedPrefetch.has1 && (
-        !fdipPrefetch.has1 || io.fdip.distance > PreferFdipDistance.U
-      )) -> queuedPrefetch
+      (queuedPrefetch.has1 && allowQueuedInterleave) -> queuedPrefetch
     )
   )
 

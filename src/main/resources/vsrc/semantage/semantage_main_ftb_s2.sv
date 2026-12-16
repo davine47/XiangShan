@@ -108,11 +108,16 @@ module semantage_main_ftb_s2
     for (int unsigned c = 0; c < FE_MAX_COND; c++) begin
       u_mdata.ctr[c] = commit_i.actual_dir_mask[c] ? 2'd2 : 2'd1;
     end
-    u_mdata.exits[0].valid    = 1'b1;
-    u_mdata.exits[0].dir_mask = commit_i.actual_dir_mask;
-    u_mdata.exits[0].is_ret   = commit_i.ends_ret;
-    u_mdata.exits[0].is_ind   = commit_i.ends_ind;
-    u_mdata.exits[0].next_pc  = commit_i.actual_next_pc;
+    u_mdata.exits[0].valid            = 1'b1;
+    u_mdata.exits[0].dir_mask         = commit_i.actual_dir_mask;
+    u_mdata.exits[0].is_ret           = commit_i.ends_ret;
+    u_mdata.exits[0].is_ind           = commit_i.ends_ind;
+    u_mdata.exits[0].is_call_ret_fold = commit_i.is_call_ret_fold;
+    u_mdata.exits[0].ras_op           = commit_i.is_call_ret_fold ? RAS_OP_CALL_RET_FOLD :
+                                        (commit_i.has_call && commit_i.ends_ret) ? RAS_OP_SWAP :
+                                        commit_i.has_call ? RAS_OP_PUSH :
+                                        commit_i.ends_ret ? RAS_OP_POP : RAS_OP_NONE;
+    u_mdata.exits[0].next_pc          = commit_i.actual_next_pc;
 
     u_idata        = '0;
     u_idata.valid  = 1'b1;
@@ -235,27 +240,37 @@ module semantage_main_ftb_s2
           s1_mftb_d.dir_mask = mw.dom_mask;
           s1_mftb_d.exits    = mw.exits;
 
+          logic    sel_fold;
+          ras_op_e sel_ras_op;
           slot_found = 1'b0;
           sel_tgt    = s1_pc_q + 64'd24;
           sel_ret    = 1'b0;
           sel_ind    = 1'b0;
+          sel_fold   = 1'b0;
+          sel_ras_op = RAS_OP_NONE;
           for (int unsigned e = 0; e < FE_FTB_EXITS; e++) begin
             if (!slot_found && mw.exits[e].valid && (mw.exits[e].dir_mask == mw.dom_mask)) begin
               slot_found = 1'b1;
               sel_tgt    = mw.exits[e].next_pc;
               sel_ret    = mw.exits[e].is_ret;
               sel_ind    = mw.exits[e].is_ind;
+              sel_fold   = mw.exits[e].is_call_ret_fold;
+              sel_ras_op = mw.exits[e].ras_op;
             end
           end
           if (!slot_found && mw.exits[0].valid) begin
-            sel_tgt = mw.exits[0].next_pc;
-            sel_ret = mw.exits[0].is_ret;
-            sel_ind = mw.exits[0].is_ind;
+            sel_tgt    = mw.exits[0].next_pc;
+            sel_ret    = mw.exits[0].is_ret;
+            sel_ind    = mw.exits[0].is_ind;
+            sel_fold   = mw.exits[0].is_call_ret_fold;
+            sel_ras_op = mw.exits[0].ras_op;
           end
 
-          s1_mftb_d.is_ret = sel_ret;
-          s1_mftb_d.is_ind = sel_ind;
-          if (sel_ret) begin
+          s1_mftb_d.is_ret           = sel_ret;
+          s1_mftb_d.is_ind           = sel_ind;
+          s1_mftb_d.is_call_ret_fold = sel_fold;
+          s1_mftb_d.ras_op           = sel_ras_op;
+          if (sel_ret && !sel_fold) begin
             s1_mftb_d.next_pc = s1_ras_top_q;
           end else if (sel_ind && s1_mftb_d.ittg_hit) begin
             s1_mftb_d.next_pc = s1_mftb_d.ittg_pred_pc;

@@ -148,8 +148,10 @@ class FrontendInlinedImp(outer: FrontendInlined) extends FrontendInlinedImpBase(
   // trigger
   ifu.io.frontendTrigger := csrCtrl.frontendTrigger
 
-  // RVCDecoder fsIsOff
+  // RVCDecoder fsIsOff & Rev 4.0 TC-512 1-cycle FENCE.I / SFENCE.VMA / SATP coherency flush
   ifu.io.csrFsIsOff := csrCtrl.fsIsOff
+  ifu.io.coherencyFlush := RegNext(io.fencei) || sfence.valid ||
+    tlbCsr.satp.changed || tlbCsr.vsatp.changed || tlbCsr.hgatp.changed || tlbCsr.priv.virtChanged
 
   // bpu ctrl
   bpu.io.ctrl        := csrCtrl.bpCtrl
