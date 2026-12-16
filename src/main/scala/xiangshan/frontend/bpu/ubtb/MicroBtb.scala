@@ -89,12 +89,24 @@ class MicroBtb(implicit p: Parameters) extends BasePredictor with HasMicroBtbPar
   private val s1_hitIdx   = OHToUInt(s1_hitOH)
   private val s1_hitEntry = Mux1H(s1_hitOH, entries)
 
-  // we do always-taken prediction in ubtb
+  // SEMANTAGE Multi-Exit uFTB (dir_mask + slot2 secondary exit selection)
+  private val enableMultiExit = bpuParameters.semantageParameters.EnableMultiExitUftb
+  private val s1_slot1IsCond  = s1_hitEntry.slot1.attribute.isConditional
+  private val s1_slot1Taken   = !s1_slot1IsCond || (!enableMultiExit.B || s1_hitEntry.slot1.dirCtr(1))
+  private val s1_useSlot2     = enableMultiExit.B && !s1_slot1Taken && s1_hitEntry.slot2.valid && s1_hitEntry.slot2.taken
+  private val s1_anyTaken     = s1_slot1Taken || s1_useSlot2
+
   io.prediction.valid            := s1_hit && io.enable
-  io.prediction.bits.taken       := s1_hit
-  io.prediction.bits.cfiPosition := s1_hitEntry.slot1.position
-  io.prediction.bits.target      := getFullTarget(s1_startPc, s1_hitEntry.slot1.target, s1_hitEntry.slot1.targetCarry)
-  io.prediction.bits.attribute   := s1_hitEntry.slot1.attribute
+  io.prediction.bits.taken       := s1_hit && s1_anyTaken
+  io.prediction.bits.cfiPosition := Mux(s1_useSlot2, s1_hitEntry.slot2.position, s1_hitEntry.slot1.position)
+  io.prediction.bits.target := Mux(
+    s1_useSlot2,
+    getFullTarget(s1_startPc, s1_hitEntry.slot2.target, s1_hitEntry.slot2.targetCarry),
+    getFullTarget(s1_startPc, s1_hitEntry.slot1.target, s1_hitEntry.slot1.targetCarry)
+  )
+  io.prediction.bits.attribute := Mux(s1_useSlot2, s1_hitEntry.slot2.attribute, s1_hitEntry.slot1.attribute)
+
+  XSPerfAccumulate("semantage_uftb_use_slot2", s1_hit && s1_fire && s1_useSlot2)
 
   // update replacer
   replacer.io.predTouch.valid := s1_hit && s1_fire
@@ -147,6 +159,12 @@ class MicroBtb(implicit p: Parameters) extends BasePredictor with HasMicroBtbPar
   private val t1_hitPositionSame  = t1_hitEntry.slot1.position === t1_position
   private val t1_hitAttributeSame = t1_hitEntry.slot1.attribute === t1_attribute
   private val t1_hitTargetSame    = t1_hitEntry.slot1.target === t1_target
+
+  private val t1_hitSlot2Same = t1_hitEntry.slot2.valid &&
+    t1_hitEntry.slot2.position === t1_position &&
+    t1_hitEntry.slot2.attribute === t1_attribute &&
+    t1_hitEntry.slot2.target === t1_target
+
   // init a new entry
   private def initEntryIfNotUseful(notUseful: Bool): Unit =
     when(notUseful) {
@@ -157,9 +175,10 @@ class MicroBtb(implicit p: Parameters) extends BasePredictor with HasMicroBtbPar
       t1_updatedEntry.slot1.attribute      := t1_attribute
       t1_updatedEntry.slot1.target         := t1_target
       t1_updatedEntry.slot1.isStaticTarget := true.B // inits at true, set to false when we see a different target
+      t1_updatedEntry.slot1.dirCtr         := Mux(t1_attribute.isConditional, 2.U, 3.U)
       t1_updatedEntry.slot1.targetCarry.foreach(_ := t1_targetCarry.get) // if (EnableTargetFix)
-      // TODO: 2-taken train
       t1_updatedEntry.slot2.valid := false.B
+      t1_updatedEntry.slot2.taken := false.B
     }.otherwise {
       t1_updatedEntry.usefulCnt := t1_hitEntry.usefulCnt.getDecrease()
     }
@@ -169,18 +188,60 @@ class MicroBtb(implicit p: Parameters) extends BasePredictor with HasMicroBtbPar
       // not hit
       // init a new entry if actually taken
       initEntryIfNotUseful(true.B)
-    }.elsewhen(!t1_hitAttributeSame || !t1_hitPositionSame || !t1_hitTargetSame || !t1_actualTaken) {
+    }.elsewhen(t1_hitAttributeSame && t1_hitPositionSame && t1_hitTargetSame) {
+      when(t1_actualTaken) {
+        t1_updatedEntry.usefulCnt := t1_hitEntry.usefulCnt.getIncrease()
+        t1_updatedEntry.slot1.dirCtr := Mux(
+          t1_hitEntry.slot1.dirCtr === 3.U,
+          3.U,
+          t1_hitEntry.slot1.dirCtr + 1.U
+        )
+      }.otherwise {
+        t1_updatedEntry.slot1.dirCtr := Mux(
+          t1_hitEntry.slot1.dirCtr === 0.U,
+          0.U,
+          t1_hitEntry.slot1.dirCtr - 1.U
+        )
+        when(!(enableMultiExit.B && t1_hitEntry.slot2.valid)) {
+          initEntryIfNotUseful(t1_hitNotUseful)
+        }
+      }
+    }.elsewhen(enableMultiExit.B && t1_actualTaken && t1_position > t1_hitEntry.slot1.position && t1_hitEntry.slot1.attribute.isConditional) {
+      // SEMANTAGE 2-Exit Training: earlier conditional slot1 fell through and a downstream exit at t1_position took!
+      t1_updatedEntry.slot1.dirCtr := Mux(t1_hitEntry.slot1.dirCtr === 0.U, 0.U, t1_hitEntry.slot1.dirCtr - 1.U)
+      t1_updatedEntry.slot2.valid     := true.B
+      t1_updatedEntry.slot2.taken     := true.B
+      t1_updatedEntry.slot2.position  := t1_position
+      t1_updatedEntry.slot2.attribute := t1_attribute
+      t1_updatedEntry.slot2.target    := t1_target
+      t1_updatedEntry.slot2.targetCarry.foreach(_ := t1_targetCarry.get)
+      t1_updatedEntry.usefulCnt := t1_hitEntry.usefulCnt.getIncrease()
+    }.elsewhen(enableMultiExit.B && t1_actualTaken && t1_position < t1_hitEntry.slot1.position && t1_attribute.isConditional) {
+      // SEMANTAGE 2-Exit Promotion: newly taken earlier conditional branch becomes slot1, existing slot1 shifts to slot2!
+      t1_updatedEntry.slot2.valid     := true.B
+      t1_updatedEntry.slot2.taken     := true.B
+      t1_updatedEntry.slot2.position  := t1_hitEntry.slot1.position
+      t1_updatedEntry.slot2.attribute := t1_hitEntry.slot1.attribute
+      t1_updatedEntry.slot2.target    := t1_hitEntry.slot1.target
+      t1_updatedEntry.slot2.targetCarry.zip(t1_hitEntry.slot1.targetCarry).foreach { case (d, s) => d := s }
+      t1_updatedEntry.slot1.position       := t1_position
+      t1_updatedEntry.slot1.attribute      := t1_attribute
+      t1_updatedEntry.slot1.target         := t1_target
+      t1_updatedEntry.slot1.isStaticTarget := true.B
+      t1_updatedEntry.slot1.dirCtr         := 2.U
+      t1_updatedEntry.slot1.targetCarry.foreach(_ := t1_targetCarry.get)
+      t1_updatedEntry.usefulCnt := t1_hitEntry.usefulCnt.getIncrease()
+    }.elsewhen(enableMultiExit.B && t1_hitSlot2Same) {
+      t1_updatedEntry.slot2.taken := t1_actualTaken
+      when(t1_actualTaken) {
+        t1_updatedEntry.usefulCnt := t1_hitEntry.usefulCnt.getIncrease()
+      }
+    }.otherwise {
       // hit, but attribute/position mismatch, or actually not taken
-      // if already not useful and actually taken, init a new entry, otherwise decrease usefulCnt
       initEntryIfNotUseful(t1_hitNotUseful)
-      // and, if we've seen a different target, mark target as not static
       when(!t1_hitTargetSame) {
         t1_updatedEntry.slot1.isStaticTarget := false.B
       }
-    }.otherwise {
-      // everything matches, and actually taken
-      // increase usefulCnt
-      t1_updatedEntry.usefulCnt := t1_hitEntry.usefulCnt.getIncrease()
     }
   }
 

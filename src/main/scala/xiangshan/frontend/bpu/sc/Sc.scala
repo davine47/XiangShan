@@ -47,6 +47,7 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
     val imli:                UInt                  = Input(UInt(ImliHistoryLength.W))
     val commonHR:            CommonHREntry         = Input(new CommonHREntry())
     val trainFoldedPathHist: PhrAllFoldedHistories = Input(new PhrAllFoldedHistories(AllFoldedHistoryInfo))
+    val fromSpePercsum:      Vec[SInt]             = Input(Vec(NumWays, SInt(11.W)))
     val scTakenMask:         Vec[Bool]             = Output(Vec(NumBtbResultEntries, Bool()))
     val scUsed:              Vec[Bool]             = Output(Vec(NumBtbResultEntries, Bool()))
     val meta:                ScMeta                = Output(new ScMeta())
@@ -230,8 +231,10 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
   private val s2_pathPercsum   = VecInit(s1_pathPercsum.map(RegEnable(_, s1_fire)))
   private val s2_globalPercsum = VecInit(s1_globalPercsum.map(RegEnable(_, s1_fire)))
 
-  private val s2_mergePercsum = Seq(s2_pathPercsum, s2_globalPercsum, s2_bwPercsum, s2_imliPercsum)
-  private val s2_sumPercsum   = VecInit.tabulate(NumWays)(j => ParallelSingedExpandingAdd(s2_mergePercsum.map(_(j))))
+  // Fuse SEMANTAGE SPE (PPU + CRCU + IFFU) semantic perception sum directly into SC S2->S3 fusion tree
+  private val s2_speScaledPercsum = VecInit(io.fromSpePercsum.map(s => (s >> 1).asSInt))
+  private val s2_mergePercsum     = Seq(s2_pathPercsum, s2_globalPercsum, s2_bwPercsum, s2_imliPercsum, s2_speScaledPercsum)
+  private val s2_sumPercsum       = VecInit.tabulate(NumWays)(j => ParallelSingedExpandingAdd(s2_mergePercsum.map(_(j))))
 
   private val s2_mbtbResult        = io.mbtbResult
   private val s2_providerTakenMask = VecInit(io.providerTakenCtrs.map(_.bits.isPositive))

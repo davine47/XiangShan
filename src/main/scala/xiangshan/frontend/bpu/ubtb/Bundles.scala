@@ -45,6 +45,8 @@ class MicroBtbEntry(implicit p: Parameters) extends MicroBtbBundle {
   class Slot1 extends SlotBase {
     // whether branch in slot 1 has a static target
     val isStaticTarget: Bool = Bool()
+    // SEMANTAGE uFTB multi-exit dir_mask bimodal counter for conditional slot1
+    val dirCtr: UInt = UInt(2.W)
   }
 
   class Slot2 extends SlotBase {

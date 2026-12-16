@@ -43,6 +43,7 @@ import xiangshan.frontend.IfuToInstrUncacheIO
 import xiangshan.frontend.InstrUncacheToIfuIO
 import xiangshan.frontend.PreDecodeInfo
 import xiangshan.frontend.bpu.BranchAttribute
+import xiangshan.frontend.bpu.semantage.IfuToBpuSpeIO
 import xiangshan.frontend.ibuffer.IBufPtr
 
 class Ifu(implicit p: Parameters) extends IfuModule
@@ -80,6 +81,9 @@ class Ifu(implicit p: Parameters) extends IfuModule
 
     // Topdown analysis
     val backendRedirectTopdown: BackendRedirectTopdown = Input(new BackendRedirectTopdown)
+
+    // Wangjie SEMANTAGE Path B Zero-Backend-Forwarding Predecode/Expanded Instruction Stream -> BPU SPE
+    val toBpuSpe: IfuToBpuSpeIO = Output(new IfuToBpuSpeIO)
   }
   val io: IfuIO = IO(new IfuIO)
 
@@ -713,6 +717,21 @@ class Ifu(implicit p: Parameters) extends IfuModule
   uncacheRedirect.halfRviInfo.valid     := uncacheNeedResend
   uncacheRedirect.halfRviInfo.bits.pc   := uncachePc
   uncacheRedirect.halfRviInfo.bits.data := uncacheData(15, 0)
+
+  // Wangjie SEMANTAGE Path B Zero-Backend-Forwarding Stage-2 Stream -> BPU SPE
+  io.toBpuSpe.fire       := s2_fire && !s2_useUncacheFetch
+  io.toBpuSpe.blockStart := VecInit(s2_fetchBlock.map(_.startVAddr.unGuard))
+  io.toBpuSpe.blockValid := VecInit((0 until FetchPorts).map(i => if (i == 0) s2_firstValid else s2_secondValid))
+  for (i <- 0 until IBufferEnqueueWidth) {
+    val laneEn = io.toIBuffer.bits.enqEnable(i) && io.toIBuffer.bits.valid(i) && !s2_useUncacheFetch
+    io.toBpuSpe.lanes(i).valid       := laneEn
+    io.toBpuSpe.lanes(i).pc          := s2_alignedInstrPcVec(i).unGuard
+    io.toBpuSpe.lanes(i).instr       := s2_expandedInstrDataVec(i)
+    io.toBpuSpe.lanes(i).ftqPtr      := io.toIBuffer.bits.ftqPtr(i)
+    io.toBpuSpe.lanes(i).isLastInFtq := io.toIBuffer.bits.isLastInFtqEntry(i)
+    io.toBpuSpe.lanes(i).attribute   := s2_alignedPdInfoVec(i).brAttribute
+    io.toBpuSpe.lanes(i).predTaken   := io.toIBuffer.bits.instrEndOffset(i).predTaken
+  }
   /* *****************************************************************************
    * IFU Write-back Stage
    * - write back preDecode information to Ftq to update

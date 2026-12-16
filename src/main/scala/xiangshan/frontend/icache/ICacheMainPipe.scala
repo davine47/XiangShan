@@ -420,6 +420,7 @@ class ICacheMainPipe(implicit p: Parameters) extends ICacheModule
     toMissArbiter.io.in(i).valid         := s1_valid && s1_shouldFetch(i) && !s1_hasSend(i) && !s1_flush
     toMissArbiter.io.in(i).bits.blkPAddr := getBlkAddrFromPTag(s1_vAddr(i), s1_pTag)
     toMissArbiter.io.in(i).bits.vSetIdx  := s1_vSetIdx(i)
+    toMissArbiter.io.in(i).bits.l2Only   := false.B
   }
   toMiss <> toMissArbiter.io.out
 

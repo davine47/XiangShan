@@ -1,0 +1,220 @@
+// Copyright (c) 2025-2026 Wangjie & XiangShan Integration
+// Licensed under Mulan PSL v2.
+
+package xiangshan.frontend.bpu.semantage
+
+import chisel3._
+import chisel3.util._
+import org.chipsalliance.cde.config.Parameters
+import utility.XSPerfAccumulate
+import xiangshan.frontend.Pc
+import xiangshan.frontend.bpu.BpuModule
+import xiangshan.frontend.bpu.BpuTrain
+import xiangshan.frontend.bpu.HalfAlignHelper
+import xiangshan.frontend.bpu.Prediction
+import xiangshan.frontend.bpu.StageCtrl
+
+class SemantageLoopEntry(tagWidth: Int, iterWidth: Int, confWidth: Int, ageWidth: Int) extends Bundle {
+  val valid:    Bool = Bool()
+  val tag:      UInt = UInt(tagWidth.W)
+  val pastIter: UInt = UInt(iterWidth.W)
+  val currIter: UInt = UInt(iterWidth.W)
+  val conf:     UInt = UInt(confWidth.W)
+  val age:      UInt = UInt(ageWidth.W)
+  val dir:      Bool = Bool() // repeating in-loop branch direction (usually taken = true)
+}
+
+/**
+ * Wangjie SEMANTAGE Trimmed 4-Way Skewed-Associative Loop Override Predictor (semantage_loop.sv):
+ * - 64 entries (16 sets x 4 skewed ways)
+ * - High-confidence (conf == 4'hF) override of fixed-trip inner loop exit branches in BPU S2/S3
+ */
+class SemantageLoop(implicit p: Parameters)
+    extends BpuModule
+    with HasSemantageParameters
+    with HalfAlignHelper {
+
+  class SemantageLoopIO extends Bundle {
+    val enable:       Bool                   = Input(Bool())
+    val stageCtrl:    StageCtrl              = Input(new StageCtrl)
+    val s1_startPc:   Pc                     = Input(Pc())
+    val s1_positions: Vec[UInt]              = Input(Vec(NumBtbResultEntries, UInt(CfiPositionWidth.W)))
+    val s2_mbtbRes:   Vec[Valid[Prediction]] = Input(Vec(NumBtbResultEntries, Valid(new Prediction)))
+    val train:        BpuTrain               = Input(new BpuTrain)
+
+    val loopValidVec: Vec[Bool]         = Output(Vec(NumBtbResultEntries, Bool()))
+    val loopTakenVec: Vec[Bool]         = Output(Vec(NumBtbResultEntries, Bool()))
+    val meta:         SemantageLoopMeta = Output(new SemantageLoopMeta)
+  }
+
+  val io: SemantageLoopIO = IO(new SemantageLoopIO)
+
+  private val setBits = log2Ceil(LoopSets) // 4 bits for 16 sets
+  private val maxConf = ((1 << LoopConfWidth) - 1).U(LoopConfWidth.W)
+  private val maxAge  = ((1 << LoopAgeWidth) - 1).U(LoopAgeWidth.W)
+
+  private val table = RegInit(
+    VecInit.fill(LoopWays)(
+      VecInit.fill(LoopSets)(
+        0.U.asTypeOf(new SemantageLoopEntry(LoopTagWidth, LoopIterWidth, LoopConfWidth, LoopAgeWidth))
+      )
+    )
+  )
+
+  // Skewed set indices matching semantage_loop.sv
+  private def skewSetIdx(cfiPc: UInt, way: Int): UInt = {
+    val base = cfiPc(setBits + 1, 2)
+    val hi1  = cfiPc(2 * setBits + 1, setBits + 2)
+    val hi2  = cfiPc(3 * setBits + 1, 2 * setBits + 2)
+    way match {
+      case 0 => base
+      case 1 => base ^ hi1
+      case 2 => base ^ hi2
+      case _ => base ^ Cat(hi1(setBits - 2, 0), hi1(setBits - 1)) ^ hi2
+    }
+  }
+
+  private def loopTag(cfiPc: UInt): UInt =
+    cfiPc(LoopTagWidth + setBits + 1, setBits + 2) ^ cfiPc(LoopTagWidth + setBits + 7, setBits + 8)
+
+  /* --------------------------------------------------------------------------------------------------------------
+     Predict Stage S1 -> S2
+     -------------------------------------------------------------------------------------------------------------- */
+  private val s1_fire = io.stageCtrl.s1_fire && io.enable
+  private val s2_fire = io.stageCtrl.s2_fire && io.enable
+
+  private val s1_hitVec  = Wire(Vec(NumBtbResultEntries, Bool()))
+  private val s1_ovrVec  = Wire(Vec(NumBtbResultEntries, Bool()))
+  private val s1_predVec = Wire(Vec(NumBtbResultEntries, Bool()))
+  private val s1_wayVec  = Wire(Vec(NumBtbResultEntries, UInt(log2Ceil(LoopWays).W)))
+
+  for (i <- 0 until NumBtbResultEntries) {
+    val cfiPc = getCfiPcFromPosition(io.s1_startPc, io.s1_positions(i)).toUInt
+    val tag   = loopTag(cfiPc)
+    val wayEntries = VecInit((0 until LoopWays).map { w =>
+      table(w)(skewSetIdx(cfiPc, w))
+    })
+    val wayHits = VecInit((0 until LoopWays).map { w =>
+      wayEntries(w).valid && wayEntries(w).tag === tag
+    })
+    val hitOH = PriorityEncoderOH(wayHits)
+    val hit   = wayHits.asUInt.orR
+    val entry = Mux1H(hitOH, wayEntries)
+
+    val isExitIter = (entry.currIter + 1.U) === entry.pastIter && entry.pastIter =/= 0.U
+    val predTaken  = Mux(isExitIter, !entry.dir, entry.dir)
+
+    s1_hitVec(i)  := hit
+    s1_ovrVec(i)  := hit && (entry.conf === maxConf) && (entry.pastIter > 1.U)
+    s1_predVec(i) := predTaken
+    s1_wayVec(i)  := OHToUInt(hitOH)
+  }
+
+  private val s2_hitVec  = RegEnable(s1_hitVec, s1_fire)
+  private val s2_ovrVec  = RegEnable(s1_ovrVec, s1_fire)
+  private val s2_predVec = RegEnable(s1_predVec, s1_fire)
+  private val s2_wayVec  = RegEnable(s1_wayVec, s1_fire)
+
+  for (i <- 0 until NumBtbResultEntries) {
+    val isCond = io.s2_mbtbRes(i).valid && io.s2_mbtbRes(i).bits.attribute.isConditional
+    io.loopValidVec(i) := io.enable && isCond && s2_ovrVec(i)
+    io.loopTakenVec(i) := s2_predVec(i)
+  }
+
+  io.meta.hitVec      := RegEnable(s2_hitVec, s2_fire)
+  io.meta.overrideVec := RegEnable(io.loopValidVec, s2_fire)
+  io.meta.predVec     := RegEnable(s2_predVec, s2_fire)
+  io.meta.wayVec      := RegEnable(s2_wayVec, s2_fire)
+
+  /* --------------------------------------------------------------------------------------------------------------
+     Train Stage T0 (Update trip count, confidence, and replacement age on resolved conditional branches)
+     -------------------------------------------------------------------------------------------------------------- */
+  private val t0_fire     = io.stageCtrl.t0_fire && io.enable
+  private val t0_branches = io.train.branches
+  private val t0_condMask = VecInit(t0_branches.map(b => b.valid && b.bits.attribute.isConditional))
+
+  // Process first conditional branch in the resolved block (inner-loop backward branch hot path)
+  private val t0_hasCond = t0_condMask.asUInt.orR
+  private val t0_selOH   = PriorityEncoderOH(t0_condMask)
+  private val t0_br      = Mux1H(t0_selOH, t0_branches)
+  private val t0_cfiPc   = getCfiPcFromPosition(io.train.startPc, t0_br.bits.cfiPosition).toUInt
+  private val t0_tag     = loopTag(t0_cfiPc)
+  private val t0_setVec  = VecInit((0 until LoopWays).map(w => skewSetIdx(t0_cfiPc, w)))
+
+  private val t0_wayEntries = VecInit((0 until LoopWays).map(w => table(w)(t0_setVec(w))))
+  private val t0_wayHits    = VecInit((0 until LoopWays).map(w => t0_wayEntries(w).valid && t0_wayEntries(w).tag === t0_tag))
+  private val t0_hit        = t0_wayHits.asUInt.orR
+  private val t0_hitWayOH   = PriorityEncoderOH(t0_wayHits)
+  private val t0_hitWay     = OHToUInt(t0_hitWayOH)
+  private val t0_entry      = Mux1H(t0_hitWayOH, t0_wayEntries)
+
+  // Backward taken conditional branches are prime loop candidates
+  private val t0_isBackward = t0_br.bits.target.toUInt < t0_cfiPc
+
+  when(t0_fire && t0_hasCond) {
+    val actualTaken = t0_br.bits.taken
+    when(t0_hit) {
+      val setIdx      = t0_setVec(t0_hitWay)
+      val nextIter    = t0_entry.currIter + 1.U
+      val continuing  = actualTaken === t0_entry.dir
+      val updated     = WireDefault(t0_entry)
+
+      when(continuing) {
+        updated.currIter := nextIter
+        // If exceeded learned pastIter, loop trip changed -> reset confidence & pastIter
+        when(t0_entry.pastIter =/= 0.U && nextIter >= t0_entry.pastIter) {
+          updated.pastIter := 0.U
+          updated.conf     := 0.U
+        }
+      }.otherwise {
+        // Loop exited!
+        updated.currIter := 0.U
+        when(t0_entry.pastIter === 0.U) {
+          // First observed loop exit: record trip count
+          updated.pastIter := nextIter
+          updated.conf     := Mux(nextIter > 1.U, 3.U, 0.U)
+          updated.age      := maxAge
+        }.elsewhen(nextIter === t0_entry.pastIter) {
+          // Exact trip count match -> boost confidence rapidly toward 4'hF
+          updated.conf := Mux(t0_entry.conf >= (maxConf - 3.U), maxConf, t0_entry.conf + 3.U)
+          updated.age  := maxAge
+        }.otherwise {
+          // Irregular trip count -> decay/re-learn
+          updated.pastIter := nextIter
+          updated.conf     := 0.U
+          updated.age      := Mux(t0_entry.age > 0.U, t0_entry.age - 1.U, 0.U)
+        }
+      }
+      table(t0_hitWay)(setIdx) := updated
+    }.elsewhen(t0_br.bits.mispredict || (t0_isBackward && actualTaken)) {
+      // Allocate on misprediction or backward loop-back branch in an invalid or zero-age way
+      val canAllocMask = VecInit((0 until LoopWays).map { w =>
+        !t0_wayEntries(w).valid || t0_wayEntries(w).age === 0.U
+      })
+      when(canAllocMask.asUInt.orR) {
+        val allocWay             = PriorityEncoder(canAllocMask)
+        val setIdx               = t0_setVec(allocWay)
+        val newEntry             = Wire(new SemantageLoopEntry(LoopTagWidth, LoopIterWidth, LoopConfWidth, LoopAgeWidth))
+        newEntry.valid           := true.B
+        newEntry.tag             := t0_tag
+        newEntry.pastIter        := 0.U
+        newEntry.currIter        := Mux(actualTaken, 1.U, 0.U)
+        newEntry.conf            := 0.U
+        newEntry.age             := 4.U
+        newEntry.dir             := true.B
+        table(allocWay)(setIdx)  := newEntry
+      }.otherwise {
+        // Age decay all 4 skewed candidates so stale entries become replaceable
+        for (w <- 0 until LoopWays) {
+          val s = t0_setVec(w)
+          when(table(w)(s).age > 0.U) {
+            table(w)(s).age := table(w)(s).age - 1.U
+          }
+        }
+      }
+    }
+  }
+
+  XSPerfAccumulate("semantage_loop_s2_override", s2_fire && io.loopValidVec.asUInt.orR)
+  XSPerfAccumulate("semantage_loop_train_hit", t0_fire && t0_hasCond && t0_hit)
+}

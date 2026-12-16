@@ -286,18 +286,27 @@ class MainPipeToWayLookupBundle(implicit p: Parameters) extends ICacheBundle {
 class PrefetchSource extends Bundle {
   val value: UInt = PrefetchSource.Value()
 
-  def isFdip: Bool = value === PrefetchSource.Value.Fdip
-  def isSw:   Bool = value === PrefetchSource.Value.Sw
+  def isFdip:        Bool = value === PrefetchSource.Value.Fdip
+  def isSw:          Bool = value === PrefetchSource.Value.Sw
+  def isShadowTier1: Bool = value === PrefetchSource.Value.ShadowTier1
+  def isShadowTier2: Bool = value === PrefetchSource.Value.ShadowTier2
+  def isShadowTier3: Bool = value === PrefetchSource.Value.ShadowTier3
+  def isShadow:      Bool = isShadowTier1 || isShadowTier2 || isShadowTier3
 
-  def inStream: Bool = isFdip // in instruction stream, i.e. should be sent to mainPipe\ifu\backend
+  def inStream:         Bool = isFdip // in instruction stream, i.e. should be sent to mainPipe\ifu\backend
+  def disallowItlbFill: Bool = isShadowTier2 || isShadowTier3 // Hop 3..8 / LeanFork: zero L1 ITLB pollution
+  def isL2Only:         Bool = isShadowTier3                  // Hop 4..8 / LeanFork: zero L1I SRAM pollution
 
   def getValidSeq: Seq[(String, Bool)] = PrefetchSource.Value.getValidSeq(value)
 }
 
 object PrefetchSource {
-  object Value extends EnumUInt(2) {
-    def Fdip: UInt = 0.U(width.W) // Fetch-directed instruction prefetch
-    def Sw:   UInt = 1.U(width.W) // Zicbop prefetch.i
+  object Value extends EnumUInt(5) {
+    def Fdip:        UInt = 0.U(width.W) // Fetch-directed instruction prefetch
+    def Sw:          UInt = 1.U(width.W) // Zicbop prefetch.i
+    def ShadowTier1: UInt = 2.U(width.W) // SEMANTAGE Shadow Hop 1..2 Direct (L1I + L2 + ITLB)
+    def ShadowTier2: UInt = 3.U(width.W) // SEMANTAGE Shadow Hop 3 Direct (L1I + L2, No ITLB)
+    def ShadowTier3: UInt = 4.U(width.W) // SEMANTAGE Shadow Hop 4..8 / Fork (L2 Only, No L1I, No ITLB)
   }
 
   def apply(that: UInt): PrefetchSource = {
@@ -306,8 +315,11 @@ object PrefetchSource {
     source
   }
 
-  def Fdip: PrefetchSource = apply(Value.Fdip)
-  def Sw:   PrefetchSource = apply(Value.Sw)
+  def Fdip:        PrefetchSource = apply(Value.Fdip)
+  def Sw:          PrefetchSource = apply(Value.Sw)
+  def ShadowTier1: PrefetchSource = apply(Value.ShadowTier1)
+  def ShadowTier2: PrefetchSource = apply(Value.ShadowTier2)
+  def ShadowTier3: PrefetchSource = apply(Value.ShadowTier3)
 }
 
 class PrefetchReqBundle(implicit p: Parameters) extends ICacheBundle {
@@ -386,6 +398,7 @@ class WayLookupWriteBundle(implicit p: Parameters) extends WayLookupBundle {
 class MissReqBundle(implicit p: Parameters) extends ICacheBundle {
   val blkPAddr: UInt = UInt((PAddrBits - blockOffBits).W)
   val vSetIdx:  UInt = UInt(idxBits.W)
+  val l2Only:   Bool = Bool()
 }
 // MissUnit -> ICacheMainPipe / ICachePrefetchPipe / ICacheWayLookup
 class MissRespBundle(implicit p: Parameters) extends ICacheBundle {
@@ -414,12 +427,14 @@ class MshrInfoBundle(implicit p: Parameters) extends ICacheBundle {
   val blkPAddr: UInt = UInt((PAddrBits - blockOffBits).W)
   val vSetIdx:  UInt = UInt(idxBits.W)
   val way:      UInt = UInt(wayBits.W)
+  val l2Only:   Bool = Bool()
 }
 
 // Mshr -> tilelink bus
 class MshrAcquireBundle(edge: TLEdgeOut)(implicit p: Parameters) extends ICacheBundle {
   val acquire: TLBundleA = new TLBundleA(edge.bundle)
   val vSetIdx: UInt      = UInt(idxBits.W)
+  val l2Only:  Bool      = Bool()
 }
 
 /* ***** Pmp ***** */

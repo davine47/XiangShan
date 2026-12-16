@@ -224,9 +224,10 @@ class FrontendInlinedImp(outer: FrontendInlined) extends FrontendInlinedImpBase(
   // return safe only when both icache & instrUncache are safe, also only when has wfiReq (like, safe := wfiReq.fire)
   io.backend.wfi.wfiSafe := DelayN(wfiReq && icache.io.wfi.wfiSafe && instrUncache.io.wfi.wfiSafe, WfiSafePortDealy)
 
-  // IFU-Ftq
+  // IFU-Ftq & IFU-BPU (SEMANTAGE Path B SPE)
   ifu.io.fromFtq <> ftq.io.toIfu
   ftq.io.fromIfu <> ifu.io.toFtq
+  bpu.io.fromIfuSpe := ifu.io.toBpuSpe
 
   bpu.io.fromFtq <> ftq.io.toBpu
   ftq.io.fromBpu <> bpu.io.toFtq

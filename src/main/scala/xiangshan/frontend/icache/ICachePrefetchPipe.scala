@@ -150,15 +150,20 @@ class ICachePrefetchPipe(implicit p: Parameters) extends ICacheModule
     * resend itlb req if miss
     ******************************************************************************
     */
+  // SEMANTAGE Hardware ITLB Gate: Hop 3..8 / LeanFork shadow prefetches never allocate/pollute 64-entry L1 ITLB.
+  private val s1_itlbGatedDrop = s1_valid && !s1_req.head.source.inStream && s1_req.head.source.disallowItlbFill &&
+    RegNext(s0_fire) && fromItlb.bits.miss
+  XSPerfAccumulate("semantage_itlb_gated_drop", s1_itlbGatedDrop)
+
   private val s1_waitItlb = RegInit(false.B)
-  when(s1_flush) {
+  when(s1_flush || s1_itlbGatedDrop) {
     s1_waitItlb := false.B
   }.elsewhen(RegNext(s0_fire) && fromItlb.bits.miss) {
     s1_waitItlb := true.B
   }.elsewhen(s1_waitItlb && !fromItlb.bits.miss) {
     s1_waitItlb := false.B
   }
-  private val s1_needItlb   = (RegNext(s0_fire) || s1_waitItlb) && fromItlb.bits.miss
+  private val s1_needItlb   = !s1_itlbGatedDrop && (RegNext(s0_fire) || s1_waitItlb) && fromItlb.bits.miss
   private val tlbValidPulse = (RegNext(s0_fire) || s1_waitItlb) && !fromItlb.bits.miss
   private val tlbValidLatch = ValidHoldBypass(tlbValidPulse, s1_fire, flush = s1_flush)
   private val tlbFinish     = tlbValidLatch
@@ -179,7 +184,7 @@ class ICachePrefetchPipe(implicit p: Parameters) extends ICacheModule
   toItlb.bits.fullva       := itlbFullVa
   toItlb.bits.checkfullva  := true.B
   fromItlb.ready           := true.B
-  io.itlb.req_kill         := false.B
+  io.itlb.req_kill         := s1_itlbGatedDrop
 
   /**
     ******************************************************************************
@@ -376,7 +381,7 @@ class ICachePrefetchPipe(implicit p: Parameters) extends ICacheModule
 
   switch(s1_state) {
     is(S1FsmState.Idle) {
-      when(s1_valid) {
+      when(s1_valid && !s1_itlbGatedDrop) {
         when(!tlbFinish) {
           s1_nextState := S1FsmState.ItlbResend
         }.elsewhen(!toWayLookup.head.fire) { // tlbFinish
@@ -384,7 +389,7 @@ class ICachePrefetchPipe(implicit p: Parameters) extends ICacheModule
         }.elsewhen(!s2_ready) { // tlbFinish && toWayLookup.head.fire
           s1_nextState := S1FsmState.EnterS2
         } // .otherwise { s1_nextState := S1FsmState.Idle }
-      }   // .otherwise { s1_nextState := S1FsmState.Idle }  // !s1_valid
+      }   // .otherwise { s1_nextState := S1FsmState.Idle }  // !s1_valid || s1_itlbGatedDrop
     }
     is(S1FsmState.ItlbResend) {
       when(tlbFinish) {
@@ -428,7 +433,7 @@ class ICachePrefetchPipe(implicit p: Parameters) extends ICacheModule
 
   s1_ready := s1_nextState === S1FsmState.Idle
   s1_fire  := (s1_nextState === S1FsmState.Idle) && s1_valid && !s1_flush // used to clear s1_valid & itlb_valid_latch
-  private val s1_realFire = s1_fire && io.csrPfEnable // real "s1 fire" that s1 enters s2
+  private val s1_realFire = s1_fire && io.csrPfEnable && !s1_itlbGatedDrop // real "s1 fire" that s1 enters s2
 
   /**
     ******************************************************************************
@@ -495,6 +500,7 @@ class ICachePrefetchPipe(implicit p: Parameters) extends ICacheModule
     toMissArbiter.io.in(i).valid         := s2_valid && s2_miss(i) && !s2_hasSend(i)
     toMissArbiter.io.in(i).bits.blkPAddr := getBlkAddrFromPTag(s2_readMetaVAddr(i), s2_pTag)
     toMissArbiter.io.in(i).bits.vSetIdx  := s2_readMetaSetIdx(i)
+    toMissArbiter.io.in(i).bits.l2Only   := s2_source.isL2Only
   }
 
   toMiss <> toMissArbiter.io.out

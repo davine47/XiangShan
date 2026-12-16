@@ -33,6 +33,9 @@ import xiangshan.frontend.bpu.mbtb.MainBtbMeta
 import xiangshan.frontend.bpu.ras.RasCommitMeta
 import xiangshan.frontend.bpu.ras.RasRedirectMeta
 import xiangshan.frontend.bpu.sc.ScMeta
+import xiangshan.frontend.bpu.semantage.SemantageLoopMeta
+import xiangshan.frontend.bpu.semantage.SemantageSpeRedirectMeta
+import xiangshan.frontend.bpu.semantage.SemantageSpeResolveMeta
 import xiangshan.frontend.bpu.tage.TageMeta
 import xiangshan.frontend.bpu.utage.MicroTageMeta
 import xiangshan.frontend.ftq.ResolveSource
@@ -221,15 +224,20 @@ class BpuPrediction(implicit p: Parameters) extends BpuBundle {
   val target:      GuardedPc = GuardedPc()
   val taken:       Bool      = Bool()
   val endPosition: UInt      = UInt(CfiPositionWidth.W)
+  // SEMANTAGE multi-slot conditional trajectory summary for Lookahead FTQ & Shadow Prefetcher
+  val condSlotMask: UInt = UInt(FetchBlockInstNum.W)
+  val predDirMask:  UInt = UInt(FetchBlockInstNum.W)
   // override valid
   val s2Override: Bool = Bool()
   val s3Override: Bool = Bool()
 
   def fromStage(startPc: GuardedPc, prediction: Prediction): Unit = {
-    this.startPc     := startPc
-    this.target      := prediction.target
-    this.taken       := prediction.taken
-    this.endPosition := prediction.cfiPosition
+    this.startPc      := startPc
+    this.target       := prediction.target
+    this.taken        := prediction.taken
+    this.endPosition  := prediction.cfiPosition
+    this.condSlotMask := Mux(prediction.attribute.isConditional, UIntToOH(prediction.cfiPosition, FetchBlockInstNum), 0.U)
+    this.predDirMask  := Mux(prediction.taken && prediction.attribute.isConditional, UIntToOH(prediction.cfiPosition, FetchBlockInstNum), 0.U)
   }
 }
 
@@ -332,21 +340,24 @@ class BpuCommit(implicit p: Parameters) extends BpuBundle with HalfAlignHelper {
   val meta: BpuCommitMeta = new BpuCommitMeta
 }
 
-// metadata for redirect (e.g. speculative state recovery) & training (e.g. rasPtr, phr)
+// metadata for redirect (e.g. speculative state recovery) & training (e.g. rasPtr, phr, SEMANTAGE SPE)
 class BpuRedirectMeta(implicit p: Parameters) extends BpuBundle {
-  val phr:          PhrMeta         = new PhrMeta
-  val commonHRMeta: CommonHRMeta    = new CommonHRMeta
-  val ras:          RasRedirectMeta = new RasRedirectMeta
+  val phr:          PhrMeta                  = new PhrMeta
+  val commonHRMeta: CommonHRMeta             = new CommonHRMeta
+  val ras:          RasRedirectMeta          = new RasRedirectMeta
+  val spe:          SemantageSpeRedirectMeta = new SemantageSpeRedirectMeta
 }
 
-// metadata for resolve training (e.g. tage, mainBtb)
+// metadata for resolve training (e.g. tage, mainBtb, SEMANTAGE SPE & Loop)
 class BpuResolveMeta(implicit p: Parameters) extends BpuBundle {
-  val mbtb:     MainBtbMeta         = new MainBtbMeta
-  val tage:     TageMeta            = new TageMeta
-  val sc:       ScMeta              = new ScMeta
-  val ittage:   IttageMeta          = new IttageMeta
-  val phr:      PhrMeta             = new PhrMeta
-  val commonHR: CommonHRResolveMeta = new CommonHRResolveMeta
+  val mbtb:     MainBtbMeta             = new MainBtbMeta
+  val tage:     TageMeta                = new TageMeta
+  val sc:       ScMeta                  = new ScMeta
+  val ittage:   IttageMeta              = new IttageMeta
+  val phr:      PhrMeta                 = new PhrMeta
+  val commonHR: CommonHRResolveMeta     = new CommonHRResolveMeta
+  val spe:      SemantageSpeResolveMeta = new SemantageSpeResolveMeta
+  val loop:     SemantageLoopMeta       = new SemantageLoopMeta
 
   // val debug_utage: Option[MicroTageMeta] = Option.when(!env.FPGAPlatform)(new MicroTageMeta)
   val utage: MicroTageMeta = new MicroTageMeta

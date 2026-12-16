@@ -41,34 +41,41 @@ import xiangshan.frontend.bpu.mbtb.MainBtb
 import xiangshan.frontend.bpu.ras.MicroRas
 import xiangshan.frontend.bpu.ras.Ras
 import xiangshan.frontend.bpu.sc.Sc
+import xiangshan.frontend.bpu.semantage.HasSemantageParameters
+import xiangshan.frontend.bpu.semantage.IfuToBpuSpeIO
+import xiangshan.frontend.bpu.semantage.SemantageLoop
+import xiangshan.frontend.bpu.semantage.SemantageSpe
 import xiangshan.frontend.bpu.tage.Tage
 import xiangshan.frontend.bpu.ubtb.MicroBtb
 import xiangshan.frontend.bpu.utage.MicroTage
 import xiangshan.frontend.bpu.utage.MicroTageMeta
 
-class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper {
+class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with HasSemantageParameters {
   class BpuIO extends Bundle {
-    val ctrl:        BpuCtrl    = Input(new BpuCtrl)
-    val resetVector: PrunedAddr = Input(PrunedAddr(PAddrBits))
-    val fromFtq:     FtqToBpuIO = Flipped(new FtqToBpuIO)
-    val toFtq:       BpuToFtqIO = new BpuToFtqIO
+    val ctrl:        BpuCtrl       = Input(new BpuCtrl)
+    val resetVector: PrunedAddr    = Input(PrunedAddr(PAddrBits))
+    val fromFtq:     FtqToBpuIO    = Flipped(new FtqToBpuIO)
+    val toFtq:       BpuToFtqIO    = new BpuToFtqIO
+    val fromIfuSpe:  IfuToBpuSpeIO = Input(new IfuToBpuSpeIO)
   }
 
   val io: BpuIO = IO(new BpuIO)
 
   /* *** submodules *** */
-  private val fallThrough = Module(new FallThroughPredictor)
-  private val ubtb        = Module(new MicroBtb)
-  private val abtb        = Module(new AheadBtb)
-  private val utage       = Module(new MicroTage)
-  private val mbtb        = Module(new MainBtb)
-  private val tage        = Module(new Tage)
-  private val ittage      = Module(new Ittage)
-  private val sc          = Module(new Sc)
-  private val ras         = Module(new Ras)
-  private val phr         = Module(new Phr)
-  private val commonHR    = Module(new CommonHR)
-  private val uras        = Module(new MicroRas)
+  private val fallThrough   = Module(new FallThroughPredictor)
+  private val ubtb          = Module(new MicroBtb)
+  private val abtb          = Module(new AheadBtb)
+  private val utage         = Module(new MicroTage)
+  private val mbtb          = Module(new MainBtb)
+  private val tage          = Module(new Tage)
+  private val ittage        = Module(new Ittage)
+  private val sc            = Module(new Sc)
+  private val ras           = Module(new Ras)
+  private val phr           = Module(new Phr)
+  private val commonHR      = Module(new CommonHR)
+  private val uras          = Module(new MicroRas)
+  private val semantageSpe  = Module(new SemantageSpe)
+  private val semantageLoop = Module(new SemantageLoop)
 
   private def predictors: Seq[BasePredictor] = Seq(
     fallThrough,
@@ -238,12 +245,39 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper {
   ittage.io.s1_foldedPhr   := phr.io.s1_foldedPhr
   ittage.io.trainFoldedPhr := phr.io.trainFoldedPhr
 
+  // SEMANTAGE SPE (Path B PPU + Unified CRCU + IFFU) & Trimmed Skewed Loop Override Predictor
+  semantageSpe.io.enable            := EnableSemantageSpe.B && ctrl.tageEnable && ctrl.mbtbEnable
+  semantageSpe.io.stageCtrl         := stageCtrl
+  semantageSpe.io.startPc           := s0_startPc.get.unGuard
+  semantageSpe.io.s1_startPc        := s1_startPc.get.unGuard
+  semantageSpe.io.s2_startPc        := s2_startPc.get.unGuard
+  semantageSpe.io.s3_startPc        := s3_startPc.get.unGuard
+  semantageSpe.io.s1_prediction     := s1_prediction
+  semantageSpe.io.s2_override       := s2_override
+  semantageSpe.io.s2_prediction     := s2_prediction
+  semantageSpe.io.s3_override       := s3_override
+  semantageSpe.io.s3_prediction     := s3_prediction
+  semantageSpe.io.redirect          := redirect
+  semantageSpe.io.mbtbResult        := mbtb.io.result
+  semantageSpe.io.providerTakenCtrs := tage.io.toSc.providerTakenCtrVec
+  semantageSpe.io.ghrTail           := commonHR.io.s0_commonHR.ghr(63.min(GhrHistoryLength - 1), 0).pad(64)
+  semantageSpe.io.fromIfu           := io.fromIfuSpe
+  semantageSpe.io.train             := train
+
+  semantageLoop.io.enable       := EnableSemantageLoop.B && ctrl.tageEnable && ctrl.mbtbEnable
+  semantageLoop.io.stageCtrl    := stageCtrl
+  semantageLoop.io.s1_startPc   := s1_startPc.get.unGuard
+  semantageLoop.io.s1_positions := mbtb.io.s1_positions
+  semantageLoop.io.s2_mbtbRes   := mbtb.io.result
+  semantageLoop.io.train        := train
+
   sc.io.mbtbResult          := mbtb.io.result
   sc.io.providerTakenCtrs   := tage.io.toSc.providerTakenCtrVec
   sc.io.foldedPathHist      := phr.io.s0_foldedPhr
   sc.io.imli                := commonHR.io.s0_imli
   sc.io.trainFoldedPathHist := phr.io.trainFoldedPhr
   sc.io.commonHR            := commonHR.io.s0_commonHR
+  sc.io.fromSpePercsum      := semantageSpe.io.s2_wayPercsum
 
   s3_flush := redirect.valid
   s2_flush := s3_flush || s3_override
@@ -254,7 +288,7 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper {
   s3_ready := s3_fire || !s3_valid
 
   private val sramResetDone = RegInit(false.B)
-  when(predictors.map(_.io.sramResetDone).reduce(_ && _)) {
+  when(predictors.map(_.io.sramResetDone).reduce(_ && _) && semantageSpe.io.sramResetDone) {
     sramResetDone := true.B
   }
   s0_fire := s1_ready && sramResetDone
@@ -402,11 +436,15 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper {
     )
   }
 
-  /* *** s3 prediction selection *** */
+  /* *** s3 prediction selection (SEMANTAGE Loop Override > SC+SPE Fusion > SPE Standalone > TAGE > Base) *** */
   private val s3_mbtbResult     = RegEnable(mbtb.io.result, s2_fire)
   private val s3_tagePrediction = RegEnable(tage.io.prediction, s2_fire)
   private val s3_scUsed         = RegEnable(sc.io.scUsed, s2_fire)
   private val s3_scTakenMask    = RegEnable(sc.io.scTakenMask, s2_fire)
+  private val s3_speUsed        = RegEnable(semantageSpe.io.speOverrideVec, s2_fire)
+  private val s3_speTakenMask   = RegEnable(semantageSpe.io.speTakenVec, s2_fire)
+  private val s3_loopUsed       = RegEnable(semantageLoop.io.loopValidVec, s2_fire)
+  private val s3_loopTakenMask  = RegEnable(semantageLoop.io.loopTakenVec, s2_fire)
   private val s3_compareMatrix  = RegEnable(s2_compareMatrix, s2_fire)
   private val s3_s1Prediction   = RegEnable(s2_s1Prediction, s2_fire)
   private val s3_s2Override     = RegEnable(s2_override, s2_fire)
@@ -417,21 +455,30 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper {
   private val s3_s2FirstTakenBranchOH = RegEnable(s2_firstTakenBranchOH, s2_fire)
 
   private val s3_takenMask = VecInit(s3_mbtbResult.zipWithIndex.map { case (entry, i) =>
+    val useLoop   = s3_loopUsed(i)
+    val loopTaken = s3_loopTakenMask(i)
     val useTage   = s3_tagePrediction.takenVec(i).valid
     val tageTaken = s3_tagePrediction.takenVec(i).bits
     val useSc     = s3_scUsed(i)
     val scTaken   = s3_scTakenMask(i)
+    val useSpe    = s3_speUsed(i)
+    val speTaken  = s3_speTakenMask(i)
 
     s3_isJumpVec(i) ||
     (s3_isCondVec(i) &&
       MuxCase(
         entry.bits.taken, // default: base table
         Seq(
+          useLoop -> loopTaken,
           useSc   -> scTaken,
+          useSpe  -> speTaken,
           useTage -> tageTaken
         )
       ))
   })
+
+  XSPerfAccumulate("semantage_s3_loop_override_applied", s3_fire && !s3_flush && s3_loopUsed.asUInt.orR)
+  XSPerfAccumulate("semantage_s3_spe_override_applied", s3_fire && !s3_flush && s3_speUsed.asUInt.orR)
   private val s3_taken = s3_takenMask.reduce(_ || _)
 
   private val s3_firstTakenBranchOH = s3_compareMatrix.getLeastElementOH(s3_takenMask)
@@ -520,6 +567,7 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper {
   s3_redirectMeta.phr          := s3_phrMeta
   s3_redirectMeta.commonHRMeta := s3_commonHRMeta
   s3_redirectMeta.ras          := ras.io.redirectMeta
+  s3_redirectMeta.spe          := semantageSpe.io.redirectMeta
 
   private val s3_resolveMeta = Wire(new BpuResolveMeta)
   s3_resolveMeta.mbtb     := RegEnable(mbtb.io.meta, s2_fire)
@@ -528,6 +576,8 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper {
   s3_resolveMeta.commonHR := commonHR.io.s3ResolveMeta
   s3_resolveMeta.ittage   := ittage.io.meta
   s3_resolveMeta.phr      := s3_phrMeta
+  s3_resolveMeta.spe      := semantageSpe.io.resolveMeta
+  s3_resolveMeta.loop     := semantageLoop.io.meta
   // s3_resolveMeta.debug_utage.foreach(_ := s3_utageMeta)
   s3_resolveMeta.utage := s3_utageMeta
 
@@ -539,12 +589,30 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper {
   println(s"bpu resolve meta width: ${s3_resolveMeta.getWidth}")
   println(s"bpu commit meta width: ${s3_commitMeta.getWidth}")
 
+  // Compute multi-slot conditional trajectory masks for Lookahead FTQ partial rollback & Shadow Prefetcher
+  private val s2_condPosMask = mbtb.io.result.zipWithIndex.map { case (e, i) =>
+    Mux(s2_isCondVec(i), UIntToOH(e.bits.cfiPosition, FetchBlockInstNum), 0.U(FetchBlockInstNum.W))
+  }.reduce(_ | _)
+  private val s2_condDirPosMask = mbtb.io.result.zipWithIndex.map { case (e, i) =>
+    Mux(s2_isCondVec(i) && s2_takenMask(i), UIntToOH(e.bits.cfiPosition, FetchBlockInstNum), 0.U(FetchBlockInstNum.W))
+  }.reduce(_ | _)
+  private val s3_condPosMask = s3_mbtbResult.zipWithIndex.map { case (e, i) =>
+    Mux(s3_isCondVec(i), UIntToOH(e.bits.cfiPosition, FetchBlockInstNum), 0.U(FetchBlockInstNum.W))
+  }.reduce(_ | _)
+  private val s3_condDirPosMask = s3_mbtbResult.zipWithIndex.map { case (e, i) =>
+    Mux(s3_isCondVec(i) && s3_takenMask(i), UIntToOH(e.bits.cfiPosition, FetchBlockInstNum), 0.U(FetchBlockInstNum.W))
+  }.reduce(_ | _)
+
   /* *** bpu to ftq io *** */
   io.toFtq.prediction.valid := s1_valid && s2_ready || s2_override || s3_override
   when(s3_override) {
     io.toFtq.prediction.bits.fromStage(s3_startPc.get, s3_prediction)
+    io.toFtq.prediction.bits.condSlotMask := s3_condPosMask
+    io.toFtq.prediction.bits.predDirMask  := s3_condDirPosMask
   }.elsewhen(s2_override) {
     io.toFtq.prediction.bits.fromStage(s2_startPc.get, s2_prediction)
+    io.toFtq.prediction.bits.condSlotMask := s2_condPosMask
+    io.toFtq.prediction.bits.predDirMask  := s2_condDirPosMask
   }.otherwise {
     io.toFtq.prediction.bits.fromStage(s1_startPc.get, s1_prediction)
   }

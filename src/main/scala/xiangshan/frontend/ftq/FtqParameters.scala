@@ -50,6 +50,7 @@ trait HasFtqPrefetchQueueParameters extends HasFtqParameters {
 
   def PreferFdipDistance: Int = pqParameters.PreferFdipDistance
 
-  def EnqueueSwNum: Int = backendParams.LduCnt // every load unit may send software prefetch.i request to pq
-  def EnqueueNum:   Int = EnqueueSwNum         // TODO: more prefetch source
+  def EnqueueSwNum:     Int = backendParams.LduCnt // every load unit may send software prefetch.i request to pq
+  def EnqueueShadowNum: Int = 1                    // SEMANTAGE Macro-Twig Shadow Prefetcher
+  def EnqueueNum:       Int = EnqueueSwNum + EnqueueShadowNum
 }

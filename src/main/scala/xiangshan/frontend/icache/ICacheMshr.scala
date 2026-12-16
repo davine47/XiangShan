@@ -67,14 +67,16 @@ class ICacheMshr(edge: TLEdgeOut, val id: Int)(implicit p: Parameters) extends I
   private val blkPAddr = RegInit(0.U((PAddrBits - blockOffBits).W))
   private val vSetIdx  = RegInit(0.U(idxBits.W))
   private val way      = RegInit(0.U(wayBits.W))
+  private val l2Only   = RegInit(false.B)
   // resolve aliasing, refer to comments on AliasTagBits in trait HasICacheParameters
   // vSetIdx is vAddr(untagBits, blockOffBits), aliasTag should be vAddr(untagBits, pgIdxBits)
   // and, AliasTagBits = untagBits - pgIdxBits, so we actually need AliasTagBits-most-significant bits of vSetIdx
   private val aliasTag = AliasTagBits.map(w => vSetIdx.head(w))
 
   // look up and return result at the same cycle
-  private val hits = io.lookUps.map { lookup =>
-    valid && !fencei && !flush && (lookup.req.bits.vSetIdx === vSetIdx) &&
+  private val hits = io.lookUps.zipWithIndex.map { case (lookup, lookIdx) =>
+    val l2Compat = if (lookIdx == 0) !l2Only else (!l2Only || lookup.req.bits.l2Only)
+    valid && !fencei && !flush && l2Compat && (lookup.req.bits.vSetIdx === vSetIdx) &&
     (lookup.req.bits.blkPAddr === blkPAddr)
   }
   // Decoupling valid and bits
@@ -103,6 +105,7 @@ class ICacheMshr(edge: TLEdgeOut, val id: Int)(implicit p: Parameters) extends I
     fencei   := false.B
     blkPAddr := io.req.bits.blkPAddr
     vSetIdx  := io.req.bits.vSetIdx
+    l2Only   := io.req.bits.l2Only
   }
 
   // send request to L2
@@ -117,6 +120,7 @@ class ICacheMshr(edge: TLEdgeOut, val id: Int)(implicit p: Parameters) extends I
   io.acquire.bits.acquire.user.lift(MemBackTypeMM).foreach(_ := true.B) // icache is always requesting main memory
   io.acquire.bits.acquire.user.lift(AliasKey).foreach(_ := aliasTag.get)
   io.acquire.bits.vSetIdx := vSetIdx
+  io.acquire.bits.l2Only  := l2Only
 
   // get victim way when acquire fire
   when(io.acquire.fire) {
@@ -140,6 +144,7 @@ class ICacheMshr(edge: TLEdgeOut, val id: Int)(implicit p: Parameters) extends I
   io.info.bits.blkPAddr := blkPAddr
   io.info.bits.vSetIdx  := vSetIdx
   io.info.bits.way      := way
+  io.info.bits.l2Only   := l2Only
 
   // we are safe to enter wfi if we have no pending response from L2
   io.wfi.wfiSafe := !(valid && issue)

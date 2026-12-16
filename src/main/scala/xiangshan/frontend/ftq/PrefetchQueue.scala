@@ -55,9 +55,11 @@ class PrefetchQueue(implicit p: Parameters) extends FtqModule
     // enqueue from non-FDIP sources
     val enq: Vec[DecoupledIO[Enqueue]] = Vec(EnqueueNum, Flipped(DecoupledIO(new Enqueue)))
     // convenient aliases
-    def enqFromSw: Seq[DecoupledIO[Enqueue]] = enq.slice(0, EnqueueSwNum)
+    def enqFromSw:     Seq[DecoupledIO[Enqueue]] = enq.slice(0, EnqueueSwNum)
+    def enqFromShadow: DecoupledIO[Enqueue]      = enq(EnqueueSwNum)
 
-    val fdip: Fdip = Input(new Fdip)
+    val flush: Bool = Input(Bool())
+    val fdip:  Fdip = Input(new Fdip)
 
     // dequeue, directly to ICache
     val deq: DecoupledIO[Dequeue] = DecoupledIO(new Dequeue)
@@ -75,14 +77,14 @@ class PrefetchQueue(implicit p: Parameters) extends FtqModule
   /* *** enqueue *** */
   io.enq.zipWithIndex.foreach { case (enqPort, i) =>
     val numEnqueued = PopCount(io.enq.take(i).map(_.valid)) // number of valid ports before this port
-    enqPort.ready := numEnqueued < numAvailable
+    enqPort.ready := !io.flush && (numEnqueued < numAvailable)
     val enqIdx = (enqPtr + numEnqueued).value
-    when(enqPort.fire) {
+    when(enqPort.fire && !io.flush) {
       mem(enqIdx).valid := true.B
       mem(enqIdx).bits  := enqPort.bits
     }
   }
-  when(io.enq.map(_.fire).reduce(_ || _)) { // gate using valid.orR to save some power, may be bad for timing
+  when(!io.flush && io.enq.map(_.fire).reduce(_ || _)) { // gate using valid.orR to save some power, may be bad for timing
     enqPtr := enqPtr + PopCount(io.enq.map(_.fire))
   }
 
@@ -166,7 +168,11 @@ class PrefetchQueue(implicit p: Parameters) extends FtqModule
   io.deq.bits.twoPrefetchCase := selectedPrefetch.twoPrefetchCase
   io.deq.bits.numFdip         := selectedPrefetch.numFdip
 
-  when(io.deq.fire) {
+  when(io.flush) {
+    enqPtr := PrefetchQueuePtr(false.B, 0.U)
+    deqPtr := PrefetchQueuePtr(false.B, 0.U)
+    mem.foreach(_.valid := false.B)
+  }.elsewhen(io.deq.fire) {
     deqPtr := deqPtr + selectedPrefetch.numQueued
     (0 until MaxPrefetchReqNum).foreach { i =>
       when(i.U < selectedPrefetch.numQueued) {
@@ -182,6 +188,7 @@ class PrefetchQueue(implicit p: Parameters) extends FtqModule
   XSPerfAccumulate("drop", PopCount(io.enq.map(port => port.valid && !port.ready)))
   XSPerfAccumulate("enq_total", PopCount(io.enq.map(_.fire)))
   XSPerfAccumulate("enq_sw", PopCount(io.enqFromSw.map(_.fire)))
+  XSPerfAccumulate("enq_shadow", io.enqFromShadow.fire)
 
   XSPerfSeqAccumulate(
     "2pf",

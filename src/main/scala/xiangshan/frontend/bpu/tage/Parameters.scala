@@ -22,16 +22,16 @@ import xiangshan.frontend.bpu.TageTableInfo
 
 case class TageParameters(
     TableInfos: Seq[TageTableInfo] = Seq(
-      // TageTableInfo(Size, NumWays, HistoryLength)
-      // Size = NumSets * NumWays * NumBanks
-      new TageTableInfo(4096, 2, 4),
-      new TageTableInfo(4096, 2, 9),
-      new TageTableInfo(4096, 2, 17),
-      new TageTableInfo(4096, 2, 29),
-      new TageTableInfo(4096, 2, 56),
-      new TageTableInfo(4096, 2, 109),
-      new TageTableInfo(4096, 2, 211),
-      new TageTableInfo(4096, 2, 397)
+      // SEMANTAGE Capacity-Aware High-Density Geometric History Spectrum (DefaultConfig)
+      // TageTableInfo(Size, NumWays, HistoryLength), Size = NumSets * NumWays * NumBanks
+      new TageTableInfo(4096, 2, 6),
+      new TageTableInfo(4096, 2, 12),
+      new TageTableInfo(4096, 2, 22),
+      new TageTableInfo(4096, 2, 40),
+      new TageTableInfo(4096, 2, 74),
+      new TageTableInfo(4096, 2, 136),
+      new TageTableInfo(4096, 2, 250),
+      new TageTableInfo(4096, 2, 460)
     ),
     NumBanks:              Int = 4, // to alleviate read-write conflicts in single-port SRAM
     TagWidth:              Int = 13,

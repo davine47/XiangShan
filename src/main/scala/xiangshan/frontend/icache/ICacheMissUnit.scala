@@ -215,8 +215,8 @@ class ICacheMissUnit(edge: TLEdgeOut)(implicit p: Parameters) extends ICacheModu
   // however, we should not latch mshr.io.resp.valid, since io.flush/fencei may clear it at any time
   private val mshrValid = allMshrInfo(idNext).valid
 
-  // get waymask from replacer when acquire fire
-  io.victim.req.valid        := acquireArb.io.out.fire
+  // get waymask from replacer when acquire fire (skip PLRU perturbation for L2-only shadow prefetches)
+  io.victim.req.valid        := acquireArb.io.out.fire && !acquireArb.io.out.bits.l2Only
   io.victim.req.bits.vSetIdx := acquireArb.io.out.bits.vSetIdx
   private val waymask = UIntToOH(mshrInfo.way)
   // maybeRvcMap: whether lower 2 bits of each 2 bytes is not 0b11
@@ -225,7 +225,9 @@ class ICacheMissUnit(edge: TLEdgeOut)(implicit p: Parameters) extends ICacheModu
   // NOTE: when flush/fencei, missUnit will still send response to mainPipe/prefetchPipe
   //       this is intentional to fix timing (io.flush -> mainPipe/prefetchPipe s2_miss -> s2_ready -> ftq ready)
   //       unnecessary response will be dropped by mainPipe/prefetchPipe/wayLookup since their sx_valid is set to false
-  private val respValid = mshrValid && lastFireNext
+  //       For SEMANTAGE Tier 3 L2-only shadow prefetches (mshrInfo.l2Only), suppress L1I SRAM & resp writeback completely.
+  private val respValid = mshrValid && lastFireNext && !mshrInfo.l2Only
+  XSPerfAccumulate("semantage_l2only_prefetch_refill", mshrValid && lastFireNext && mshrInfo.l2Only)
   // NOTE: but we should not write meta/dataArray when flush/fencei
   // NOTE: tilelink spec asks corrupt to be set when denied is set, so we don't need to check deniedReg here
   private val writeSramValid = respValid && !corruptReg && !io.flush && !io.fencei
