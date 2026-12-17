@@ -177,25 +177,52 @@ class SemantageTraceCache(implicit p: Parameters)
   /* --------------------------------------------------------------------------------------------------------------
      1. Stage 0: Tag SRAM Read + Capture Start Epoch for TFB
      -------------------------------------------------------------------------------------------------------------- */
-  private val s0_doRead = io.enable && sramReady && io.s0_reqValid && !io.s0_stall && !io.s0_flush && !io.coherencyFlush
-  private val s0_set    = calcSet(io.s0_startPc)
+  private val s0_doRead   = io.enable && sramReady && io.s0_reqValid && !io.s0_stall && !io.s0_flush && !io.coherencyFlush
+  private val s0_set      = calcSet(io.s0_startPc)
+  private val s0_fullTag  = calcFullTag(io.s0_startPc)
+  private val fillSet     = calcSet(io.fillStartPc)
+  private val fillFullTag = calcFullTag(io.fillStartPc)
+  private val fillDoWrite = Wire(Bool())
+
   tagSram.io.r.apply(s0_doRead, s0_set)
 
+  // Snoop concurrent S2 TFB commit against S0/S1 in-flight lookups so tight loops or stalls
+  // can never allocate a duplicate way for the same (fullTag, endOffset, taken, fsIsOff) key.
+  private val s0_sameAsFill = fillDoWrite &&
+    (s0_set === fillSet) &&
+    (s0_fullTag === fillFullTag) &&
+    (io.s0_endOffset === io.fillEndOffset) &&
+    (io.s0_taken === io.fillTaken) &&
+    (io.s0_fsIsOff === io.fillFsIsOff)
+
   private val s1_validQ     = RegInit(false.B)
+  private val s1_dupFilledQ = RegInit(false.B)
   private val s1_setQ       = RegEnable(s0_set, s0_doRead)
   private val s1_startPcQ   = RegEnable(io.s0_startPc, s0_doRead)
-  private val s1_fullTagQ   = RegEnable(calcFullTag(io.s0_startPc), s0_doRead)
+  private val s1_fullTagQ   = RegEnable(s0_fullTag, s0_doRead)
   private val s1_endOffsetQ = RegEnable(io.s0_endOffset, s0_doRead)
   private val s1_takenQ     = RegEnable(io.s0_taken, s0_doRead)
   private val s1_fsIsOffQ   = RegEnable(io.s0_fsIsOff, s0_doRead)
   private val s1_startEpoch = RegEnable(flushEpoch, s0_doRead)
 
+  private val s1_sameAsFill = s1_validQ && fillDoWrite &&
+    (s1_setQ === fillSet) &&
+    (s1_fullTagQ === fillFullTag) &&
+    (s1_endOffsetQ === io.fillEndOffset) &&
+    (s1_takenQ === io.fillTaken) &&
+    (s1_fsIsOffQ === io.fillFsIsOff)
+
   when(io.coherencyFlush || io.s1_flush) {
-    s1_validQ := false.B
+    s1_validQ     := false.B
+    s1_dupFilledQ := false.B
   }.elsewhen(s0_doRead) {
-    s1_validQ := true.B
+    s1_validQ     := true.B
+    s1_dupFilledQ := s0_sameAsFill
   }.elsewhen(io.s1_fire) {
-    s1_validQ := false.B
+    s1_validQ     := false.B
+    s1_dupFilledQ := false.B
+  }.elsewhen(s1_sameAsFill) {
+    s1_dupFilledQ := true.B
   }
 
   /* --------------------------------------------------------------------------------------------------------------
@@ -234,24 +261,34 @@ class SemantageTraceCache(implicit p: Parameters)
      -------------------------------------------------------------------------------------------------------------- */
   private val s2_validQ     = RegInit(false.B)
   private val s2_hitQ       = RegInit(false.B)
+  private val s2_dupFilledQ = RegInit(false.B)
   private val s2_bankBEnQ   = RegInit(false.B)
   private val s2_uopCntM1Q  = RegInit(0.U(5.W))
   private val s2_startPcQ   = RegInit(0.U.asTypeOf(Pc()))
+  private val s2_endOffsetQ = RegInit(0.U(CfiPositionWidth.W))
+  private val s2_takenQ     = RegInit(false.B)
+  private val s2_fsIsOffQ   = RegInit(false.B)
   private val s2_startEpoch = RegInit(0.U(TcEpochWidth.W))
 
   when(io.coherencyFlush || io.s2_flush) {
-    s2_validQ := false.B
-    s2_hitQ   := false.B
+    s2_validQ     := false.B
+    s2_hitQ       := false.B
+    s2_dupFilledQ := false.B
   }.elsewhen(io.s1_fire && !io.s1_flush) {
     s2_validQ     := s1_validQ
     s2_hitQ       := s1_anyHit
+    s2_dupFilledQ := s1_dupFilledQ || s1_sameAsFill
     s2_bankBEnQ   := s1_needBankB
     s2_uopCntM1Q  := s1_uopCntM1
     s2_startPcQ   := s1_startPcQ
+    s2_endOffsetQ := s1_endOffsetQ
+    s2_takenQ     := s1_takenQ
+    s2_fsIsOffQ   := s1_fsIsOffQ
     s2_startEpoch := s1_startEpoch
   }.elsewhen(io.s2_fire) {
-    s2_validQ := false.B
-    s2_hitQ   := false.B
+    s2_validQ     := false.B
+    s2_hitQ       := false.B
+    s2_dupFilledQ := false.B
   }
 
   private val s2_hitOut  = io.enable && s2_validQ && s2_hitQ && !io.coherencyFlush
@@ -279,14 +316,21 @@ class SemantageTraceCache(implicit p: Parameters)
   /* --------------------------------------------------------------------------------------------------------------
      4. TFB Commit & 1-Cycle FENCE.I / SFENCE.VMA Coherency Flush
      -------------------------------------------------------------------------------------------------------------- */
+  // Require verified S0->S1->S2 lookup key match and no concurrent in-flight duplicate fill
+  private val fillKeyMatch = s2_validQ &&
+    (calcFullTag(s2_startPcQ) === fillFullTag) &&
+    (s2_endOffsetQ === io.fillEndOffset) &&
+    (s2_takenQ === io.fillTaken) &&
+    (s2_fsIsOffQ === io.fillFsIsOff)
   private val fillEpochOk  = (s2_startEpoch === flushEpoch) && !io.coherencyFlush
   // Anti-pollution: require >= 2 uops or at least one branch in the trace, and valid count within 1..32
   private val fillCountOk  = (io.fillUopCnt >= 1.U) && (io.fillUopCnt <= TcMaxUops.U)
   private val fillAntiPoll = (io.fillUopCnt >= 2.U) || io.fillHasBranch
-  private val fillDoWrite  = io.enable && sramReady && io.fillValid && !s2_hitOut && fillEpochOk && fillCountOk && fillAntiPoll
+  fillDoWrite := io.enable && sramReady && io.fillValid && fillKeyMatch && !s2_hitOut && !s2_dupFilledQ &&
+    fillEpochOk && fillCountOk && fillAntiPoll
+  private val fillDupSkip  = io.enable && sramReady && io.fillValid && fillKeyMatch && !s2_hitOut && s2_dupFilledQ && fillEpochOk
   private val fillSquashed = io.enable && io.fillValid && !s2_hitOut && !fillEpochOk
 
-  private val fillSet          = calcSet(io.fillStartPc)
   private val s1SameSetHit     = s1_validQ && s1_anyHit && io.s1_fire && !io.s1_flush && (fillSet === s1_setQ)
   private val effPlruForVictim = Mux(s1SameSetHit, plruUpdate(plruFF(fillSet), s1_hitWay), plruFF(fillSet))
   private val fillVictimWay    = plruVictim(effPlruForVictim, validFF(fillSet))
@@ -294,7 +338,7 @@ class SemantageTraceCache(implicit p: Parameters)
   private val fillCntM1        = (io.fillUopCnt - 1.U)(4, 0)
 
   private val fillTagEntry = Wire(new TcTagEntry)
-  fillTagEntry.fullTag   := calcFullTag(io.fillStartPc)
+  fillTagEntry.fullTag   := fillFullTag
   fillTagEntry.endOffset := io.fillEndOffset
   fillTagEntry.taken     := io.fillTaken
   fillTagEntry.fsIsOff   := io.fillFsIsOff
@@ -340,6 +384,7 @@ class SemantageTraceCache(implicit p: Parameters)
   XSPerfAccumulate("semantage_tc_bank_b_active", s2_counted && io.s2_bankBActive)
   XSPerfAccumulate("semantage_tc_spe_sideband_hit", s2_counted && io.s2_speSummary.valid)
   XSPerfAccumulate("semantage_tc_tfb_commit", fillDoWrite)
+  XSPerfAccumulate("semantage_tc_tfb_dup_skip", fillDupSkip)
   XSPerfAccumulate("semantage_tc_tfb_squash", fillSquashed)
   XSPerfAccumulate("semantage_tc_fence_flush", io.coherencyFlush)
 }
