@@ -149,25 +149,19 @@ class PrefetchQueue(implicit p: Parameters) extends FtqModule
   private val mixedPrefetch = PrefetchGroup(VecInit(fdipPrefetch.req.head, queuedPrefetch.req.head), "mixed")
 
   // Rev 4.0 Mode C L1I Prefetch Arbitration:
-  // Interleave queued Mode C Shadow Prefetcher cleanly whenever FDIP has >= 3 blocks of runway
-  // (or TC-512 hit yields fetch port via tcGrantPf) without ever delaying near-term FDIP (distance < 3)
-  private val shadowTurnToggle = RegInit(false.B)
-  when(io.deq.fire) {
-    shadowTurnToggle := !shadowTurnToggle
-  }
-  private val allowQueuedInterleave = !fdipPrefetch.has1 ||
-    (io.fdip.distance > PreferFdipDistance.U) ||
-    (io.fdip.distance >= 3.U && (io.tcGrantPf || shadowTurnToggle))
+  // Never preempt 2-FDIP or near-term FDIP (distance <= 8) so ICachePrefetchPipe never starves wayLookup!
+  // Mixed (1-FDIP + 1-Shadow) still runs in parallel whenever FDIP only has 1 entry, and solo Shadow runs when FDIP is idle or far ahead.
+  private val allowQueuedSolo = !fdipPrefetch.has1 || (io.fdip.distance > 8.U)
 
   // select prefetch source:
   private val selectedPrefetch = MuxCase(
     // fallback to 1-fdip
     fdipPrefetch,
     Seq(
-      // 2-fdip > mixed 2-prefetch
-      (fdipPrefetch.has2 && !(queuedPrefetch.has1 && allowQueuedInterleave && shadowTurnToggle)) -> fdipPrefetch,
-      mixedPrefetch.has2 -> mixedPrefetch,
-      (queuedPrefetch.has1 && allowQueuedInterleave) -> queuedPrefetch
+      // 2-fdip > mixed 2-prefetch > solo queued (when FDIP idle or far ahead)
+      fdipPrefetch.has2                           -> fdipPrefetch,
+      mixedPrefetch.has2                          -> mixedPrefetch,
+      (queuedPrefetch.has1 && allowQueuedSolo)    -> queuedPrefetch
     )
   )
 

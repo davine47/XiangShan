@@ -49,6 +49,8 @@ class SemantageS1MiniTage(implicit p: Parameters)
     val s1_ghr:        UInt                       = Output(UInt(MtageGhrT2Len.W))
     val s1_nextGhr:    UInt                       = Output(UInt(MtageGhrT2Len.W))
     val s1_predDir:    UInt                       = Output(UInt(MtageSlots.W))
+    val s1_predConf:   UInt                       = Output(UInt(MtageSlots.W))
+    val s1_predStrong: UInt                       = Output(UInt(MtageSlots.W))
     val s1_mtageHit:   Bool                       = Output(Bool())
     val s1_provider:   UInt                       = Output(UInt(2.W))
     val redirectMeta:  SemantageMtageRedirectMeta = Output(new SemantageMtageRedirectMeta)
@@ -204,12 +206,19 @@ class SemantageS1MiniTage(implicit p: Parameters)
   private val s1_hitT1 = io.enable && (s1_entryT1.tag === s1_tagT1) && (s1_entryT1.tag =/= 0.U)
   private val s1_hitT2 = io.enable && (s1_entryT2.tag === s1_tagT2) && (s1_entryT2.tag =/= 0.U)
 
-  private val s1_dirT1 = VecInit((0 until MtageSlots).map(s => s1_entryT1.ctr(s)(MtageCtrWidth - 1))).asUInt
-  private val s1_dirT2 = VecInit((0 until MtageSlots).map(s => s1_entryT2.ctr(s)(MtageCtrWidth - 1))).asUInt
+  private val s1_dirT1    = VecInit((0 until MtageSlots).map(s => s1_entryT1.ctr(s)(MtageCtrWidth - 1))).asUInt
+  private val s1_dirT2    = VecInit((0 until MtageSlots).map(s => s1_entryT2.ctr(s)(MtageCtrWidth - 1))).asUInt
+  // Confidence masks to prevent weak newly-allocated/unvisited 3-bit counters (3/4) from overriding uFTB/aBTB or MainBTB
+  private val s1_confT1   = VecInit((0 until MtageSlots).map(s => s1_entryT1.ctr(s) <= 2.U || s1_entryT1.ctr(s) >= 5.U)).asUInt
+  private val s1_confT2   = VecInit((0 until MtageSlots).map(s => s1_entryT2.ctr(s) <= 2.U || s1_entryT2.ctr(s) >= 5.U)).asUInt
+  private val s1_strongT1 = VecInit((0 until MtageSlots).map(s => s1_entryT1.ctr(s) <= 1.U || s1_entryT1.ctr(s) >= 6.U)).asUInt
+  private val s1_strongT2 = VecInit((0 until MtageSlots).map(s => s1_entryT2.ctr(s) <= 1.U || s1_entryT2.ctr(s) >= 6.U)).asUInt
 
-  io.s1_provider := Mux(s1_hitT2, ProvT2, Mux(s1_hitT1, ProvT1, ProvBase))
-  io.s1_predDir  := Mux(s1_hitT2, s1_dirT2, Mux(s1_hitT1, s1_dirT1, io.s1_baseDirMask))
-  io.s1_mtageHit := s1_hitT2 || s1_hitT1
+  io.s1_provider   := Mux(s1_hitT2, ProvT2, Mux(s1_hitT1, ProvT1, ProvBase))
+  io.s1_predDir    := Mux(s1_hitT2, s1_dirT2, Mux(s1_hitT1, s1_dirT1, io.s1_baseDirMask))
+  io.s1_predConf   := Mux(s1_hitT2, s1_confT2, Mux(s1_hitT1, s1_confT1, 0.U(MtageSlots.W)))
+  io.s1_predStrong := Mux(s1_hitT2, s1_strongT2, Mux(s1_hitT1, s1_strongT1, 0.U(MtageSlots.W)))
+  io.s1_mtageHit   := s1_hitT2 || s1_hitT1
 
   // Pipeline metadata S1 -> S2 -> S3 for checkpointing & 1W training
   private val s1_resMeta = Wire(new SemantageMtageResolveMeta)
@@ -311,7 +320,7 @@ class SemantageS1MiniTage(implicit p: Parameters)
           newT2.tag := safeTagT2
           newT2.u   := false.B
           for (s <- 0 until MtageSlots) {
-            newT2.ctr(s) := Mux(t0_slotMask(s), Mux(t0_actualDir(s), 4.U, 3.U), 3.U)
+            newT2.ctr(s) := Mux(t0_slotMask(s), Mux(t0_actualDir(s), 4.U, 3.U), Mux(t0_meta.baseDir(s), 4.U, 3.U))
           }
         }.otherwise {
           newT2.u := false.B
@@ -324,14 +333,14 @@ class SemantageS1MiniTage(implicit p: Parameters)
           newT1.tag := safeTagT1
           newT1.u   := false.B
           for (s <- 0 until MtageSlots) {
-            newT1.ctr(s) := Mux(t0_slotMask(s), Mux(t0_actualDir(s), 4.U, 3.U), 3.U)
+            newT1.ctr(s) := Mux(t0_slotMask(s), Mux(t0_actualDir(s), 4.U, 3.U), Mux(t0_meta.baseDir(s), 4.U, 3.U))
           }
         }.elsewhen(!t0_meta.entryT2.u) {
           t2We      := true.B
           newT2.tag := safeTagT2
           newT2.u   := false.B
           for (s <- 0 until MtageSlots) {
-            newT2.ctr(s) := Mux(t0_slotMask(s), Mux(t0_actualDir(s), 4.U, 3.U), 3.U)
+            newT2.ctr(s) := Mux(t0_slotMask(s), Mux(t0_actualDir(s), 4.U, 3.U), Mux(t0_meta.baseDir(s), 4.U, 3.U))
           }
         }.otherwise {
           t1We    := true.B

@@ -38,6 +38,7 @@ class MicroBtb(implicit p: Parameters) extends BasePredictor with HasMicroBtbPar
 
   class MicroBtbIO(implicit p: Parameters) extends BasePredictorIO with HasFastTrainIO {
     val s1MtageHit:     Bool              = Input(Bool())
+    val s1MtageConf:    UInt              = Input(UInt(numMtageSlots.W))
     val s1MtageDir:     UInt              = Input(UInt(numMtageSlots.W))
     val predecFalseHit: Valid[Pc]         = Input(Valid(Pc()))
 
@@ -121,9 +122,9 @@ class MicroBtb(implicit p: Parameters) extends BasePredictor with HasMicroBtbPar
   io.s1BaseSlotMask := baseMaskW.asUInt
   io.s1BaseDirMask  := baseDirW.asUInt
 
-  // Combine uFTB base direction with parallel S1 Mini-TAGE dynamic override
-  private val s1_slot1CondTaken = Mux(io.s1MtageHit, io.s1MtageDir(s1_slot1Idx6), s1_baseSlot1Taken)
-  private val s1_slot2CondTaken = Mux(io.s1MtageHit, io.s1MtageDir(s1_slot2Idx6), s1_baseSlot2Taken)
+  // Combine uFTB base direction with parallel S1 Mini-TAGE dynamic override (confidence-gated per slot)
+  private val s1_slot1CondTaken = Mux(io.s1MtageHit && io.s1MtageConf(s1_slot1Idx6), io.s1MtageDir(s1_slot1Idx6), s1_baseSlot1Taken)
+  private val s1_slot2CondTaken = Mux(io.s1MtageHit && io.s1MtageConf(s1_slot2Idx6), io.s1MtageDir(s1_slot2Idx6), s1_baseSlot2Taken)
 
   private val s1_slot1Taken = !s1_slot1IsCond || s1_slot1CondTaken
   private val s1_slot2Taken = s1_hitEntry.slot2.valid && Mux(s1_hitEntry.slot2.attribute.isConditional, s1_slot2CondTaken, s1_hitEntry.slot2.taken)
