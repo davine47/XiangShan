@@ -281,8 +281,9 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
   semantageLoop.io.stageCtrl    := stageCtrl
   semantageLoop.io.s1_startPc   := s1_startPc.get.unGuard
   semantageLoop.io.s1_positions := mbtb.io.s1_positions
-  semantageLoop.io.s2_mbtbRes   := mbtb.io.result
-  semantageLoop.io.train        := train
+  semantageLoop.io.s2_mbtbRes    := mbtb.io.result
+  semantageLoop.io.redirectValid := redirect.valid
+  semantageLoop.io.train         := train
 
   sc.io.mbtbResult          := mbtb.io.result
   sc.io.providerTakenCtrs   := tage.io.toSc.providerTakenCtrVec
@@ -332,6 +333,7 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
   private def posToMtageSlot(pos: UInt): UInt = s1MiniTage.cfiPosToSlot6(pos)
 
   ubtb.io.s1MtageHit     := s1MiniTage.io.s1_mtageHit
+  ubtb.io.s1MtageConf    := s1MiniTage.io.s1_predConf
   ubtb.io.s1MtageDir     := s1MiniTage.io.s1_predDir
   ubtb.io.predecFalseHit := io.fromFtq.predecFalseHit
 
@@ -366,8 +368,9 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
     val isJump   = pred.bits.attribute.isDirect || pred.bits.attribute.isIndirect
     val isCond   = pred.bits.attribute.isConditional
     val slot6    = posToMtageSlot(pred.bits.cfiPosition)
-    val mtageDir = s1MiniTage.io.s1_predDir(slot6)
-    val condDir  = Mux(s1_utageHitMask(i), s1_utageTakenMask(i), Mux(s1MiniTage.io.s1_mtageHit, mtageDir, pred.bits.taken))
+    val mtageDir  = s1MiniTage.io.s1_predDir(slot6)
+    val mtageConf = s1MiniTage.io.s1_mtageHit && s1MiniTage.io.s1_predConf(slot6)
+    val condDir   = Mux(s1_utageHitMask(i), s1_utageTakenMask(i), Mux(mtageConf, mtageDir, pred.bits.taken))
     XSPerfAccumulate(
       s"abtb_attribute_mismatch_takenCtr${i}",
       pred.valid && isJump && !pred.bits.taken
@@ -421,6 +424,7 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
   private val s2_s1MtageHit      = RegEnable(s1MiniTage.io.s1_mtageHit, false.B, s1_fire)
   private val s2_s1MtageSlotMask = RegEnable(s1_mtageBaseSlotMask, 0.U(MtageSlots.W), s1_fire)
   private val s2_s1MtageDir      = RegEnable(s1MiniTage.io.s1_predDir, 0.U(MtageSlots.W), s1_fire)
+  private val s2_s1MtageStrong   = RegEnable(s1MiniTage.io.s1_predStrong, 0.U(MtageSlots.W), s1_fire)
 
   s2_realUtageMeta := s2_utageMeta
   s2_realUtageMeta.abtbResult.zipWithIndex.foreach { case (result, idx) =>
@@ -441,7 +445,7 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
   // Preserve S1 Mini-TAGE's 28b-GHR dynamic direction across S2/S3 whenever MainBTB bimodal counter lacks a TAGE hit!
   private val s2_baseTakenVec = VecInit(mbtb.io.result.map { entry =>
     val slot6    = posToMtageSlot(entry.bits.cfiPosition)
-    val useMtage = s2_s1MtageHit && s2_s1MtageSlotMask(slot6)
+    val useMtage = s2_s1MtageHit && s2_s1MtageSlotMask(slot6) && s2_s1MtageStrong(slot6)
     Mux(useMtage, s2_s1MtageDir(slot6), entry.bits.taken)
   })
 

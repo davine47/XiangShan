@@ -611,7 +611,7 @@ class SemantageSpe(implicit p: Parameters)
     s1_brOps(w).valid && s1_brOps(w).tag === s1_brOpTag
   })
   private val s1_semFeats = VecInit((0 until SpeGehlWays).map { w =>
-    packSemanticFeat(s1_brOps(w), s1_brOpHits(w), s1_ghrTail(15, 0))
+    Mux(s1_brOpHits(w), packSemanticFeat(s1_brOps(w), true.B, s1_ghrTail(15, 0)), 0.U(64.W))
   })
 
   private val s1_mergedSemFeat = s1_semFeats.reduce(_ ^ _)
@@ -650,23 +650,16 @@ class SemantageSpe(implicit p: Parameters)
   private val s2_speAboveTheta = Wire(Vec(NumBtbResultEntries, Bool()))
 
   for (i <- 0 until NumBtbResultEntries) {
-    val entry    = io.mbtbResult(i)
-    val isCond   = entry.valid && entry.bits.attribute.isConditional
-    val way      = getWayIdx(entry.bits.cfiPosition)
-    val brOpHit  = s2_brOpHitMask(way)
-    val sum      = s2_wayPercsum(way)
-    val absSum   = Mux(sum < 0.S, (-sum).asUInt, sum.asUInt)
-    val theta    = speTheta(way)
-    val hasProv  = io.providerTakenCtrs(i).valid
-    val provCtr  = io.providerTakenCtrs(i).bits
-    val provWeak = !hasProv || provCtr.isWeak
+    val way    = getWayIdx(io.mbtbResult(i).bits.cfiPosition)
+    val sum    = s2_wayPercsum(way)
+    val absSum = Mux(sum < 0.S, (-sum).asUInt, sum.asUInt)
+    val theta  = speTheta(way)
 
-    // Standalone SPE override strictly guards weak/missing TAGE with verified BrOpCache operand lineage & high margin;
-    // normal TAGE+SC+SPE confidence arbitration flows cleanly through SC's adaptive threshold!
-    val effTheta = theta + (theta >> 1)
+    // Faithful SEMANTAGE fusion: SPE GEHL sums are fused inside SC's adaptive threshold (Sc.scala)
+    // and never fire uncalibrated standalone overrides on TAGE misses.
     s2_spePredVec(i)    := sum > 0.S
     s2_speAboveTheta(i) := absSum >= theta
-    s2_speUsedVec(i)    := io.enable && isCond && brOpHit && provWeak && (absSum >= effTheta)
+    s2_speUsedVec(i)    := false.B
   }
 
   io.speOverrideVec := s2_speUsedVec
@@ -703,6 +696,7 @@ class SemantageSpe(implicit p: Parameters)
 
   private val t0_fire        = io.stageCtrl.t0_fire && io.enable && io.sramResetDone
   private val t0_meta        = io.train.meta.spe
+  private val t0_scMeta      = io.train.meta.sc
   private val t0_mbtbEntries = io.train.meta.mbtb.entries.flatten
   private val t0_branches    = io.train.branches
 
@@ -721,9 +715,13 @@ class SemantageSpe(implicit p: Parameters)
     }
   }
 
+  // Cooperative SC+SPE perceptron training: train SPE tables only on joint SC+SPE misprediction or low margin
+  private val t0_scValid   = t0_scMeta.tagePredValid(t0_predLaneIdx)
+  private val t0_scWrong   = t0_scMeta.scPred(t0_predLaneIdx) =/= t0_selBr.bits.taken
+  private val t0_scLowMarg = !t0_scMeta.sumAboveThres(t0_predLaneIdx)
   private val t0_speWrong  = t0_meta.spePredVec(t0_predLaneIdx) =/= t0_selBr.bits.taken
-  private val t0_needTrain = t0_fire && t0_hasCond && t0_predLaneHit &&
-    (t0_speWrong || !t0_meta.speAboveTheta(t0_predLaneIdx) || t0_selBr.bits.mispredict)
+  private val t0_needTrain = t0_fire && t0_hasCond && t0_predLaneHit && t0_scValid &&
+    (t0_scWrong || t0_scLowMarg)
 
   private val t1_needTrain = RegNext(t0_needTrain, false.B)
   private val t1_taken     = RegEnable(t0_selBr.bits.taken, t0_needTrain)
