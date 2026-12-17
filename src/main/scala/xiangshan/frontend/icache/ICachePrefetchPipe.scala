@@ -444,7 +444,11 @@ class ICachePrefetchPipe(implicit p: Parameters) extends ICacheModule
     */
   private val s2_valid = ValidHold(s1_realFire, s2_fire, s2_flush)
 
-  private val s2_source     = RegEnable(s1_req.head.source, 0.U.asTypeOf(s1_req.head.source), s1_realFire)
+  private val s1_portSources = VecInit(
+    Mux(s1_twoPrefetchCase.isOverlap2, s1_req(1).source, s1_req(0).source),
+    Mux(s1_twoPrefetchCase.isInterleave, s1_req(1).source, s1_req(0).source)
+  )
+  private val s2_portSources = RegEnable(s1_portSources, 0.U.asTypeOf(s1_portSources), s1_realFire)
   private val s2_doubleline = RegEnable(s1_readDoubleLine, 0.U.asTypeOf(s1_readDoubleLine), s1_realFire)
   private val s2_pTag       = RegEnable(s1_pTag, 0.U.asTypeOf(s1_pTag), s1_realFire)
   private val s2_exception =
@@ -500,7 +504,7 @@ class ICachePrefetchPipe(implicit p: Parameters) extends ICacheModule
     toMissArbiter.io.in(i).valid         := s2_valid && s2_miss(i) && !s2_hasSend(i)
     toMissArbiter.io.in(i).bits.blkPAddr := getBlkAddrFromPTag(s2_readMetaVAddr(i), s2_pTag)
     toMissArbiter.io.in(i).bits.vSetIdx  := s2_readMetaSetIdx(i)
-    toMissArbiter.io.in(i).bits.l2Only   := s2_source.isL2Only
+    toMissArbiter.io.in(i).bits.l2Only   := s2_portSources(i).isL2Only
   }
 
   toMiss <> toMissArbiter.io.out
@@ -535,7 +539,7 @@ class ICachePrefetchPipe(implicit p: Parameters) extends ICacheModule
   XSPerfSeqAccumulate(
     "miss",
     toMiss.fire,
-    s2_source.getValidSeq
+    s2_portSources(toMissArbiter.io.chosen).getValidSeq
   )
 
   /* *** stall reason *** */

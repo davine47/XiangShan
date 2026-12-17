@@ -151,16 +151,17 @@ class PrefetchQueue(implicit p: Parameters) extends FtqModule
   // Rev 4.0 Mode C L1I Prefetch Arbitration:
   // Never preempt 2-FDIP or near-term FDIP (distance <= 8) so ICachePrefetchPipe never starves wayLookup!
   // Mixed (1-FDIP + 1-Shadow) still runs in parallel whenever FDIP only has 1 entry, and solo Shadow runs when FDIP is idle or far ahead.
-  private val allowQueuedSolo = !fdipPrefetch.has1 || (io.fdip.distance > 8.U)
+  private val allowMixedShadow = io.fdip.distance >= 2.U
+  private val allowQueuedSolo  = !fdipPrefetch.has1 || (io.fdip.distance > 8.U)
 
   // select prefetch source:
   private val selectedPrefetch = MuxCase(
     // fallback to 1-fdip
     fdipPrefetch,
     Seq(
-      // 2-fdip > mixed 2-prefetch > solo queued (when FDIP idle or far ahead)
+      // 2-fdip > mixed 2-prefetch (only once WayLookup has runway >= 2) > solo queued (when FDIP idle or far ahead)
       fdipPrefetch.has2                           -> fdipPrefetch,
-      mixedPrefetch.has2                          -> mixedPrefetch,
+      (mixedPrefetch.has2 && allowMixedShadow)    -> mixedPrefetch,
       (queuedPrefetch.has1 && allowQueuedSolo)    -> queuedPrefetch
     )
   )

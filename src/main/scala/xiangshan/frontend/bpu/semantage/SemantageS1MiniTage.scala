@@ -148,7 +148,8 @@ class SemantageS1MiniTage(implicit p: Parameters)
   private val s2_startPcBit5 = RegEnable(io.s1_startPc(FetchBlockAlignWidth), false.B, s1_fire)
   private val s3_startPcBit5 = RegEnable(s2_startPcBit5, false.B, s2_fire)
 
-  private val s1_ghrPost = mtageGhrShiftBlock(s1_ghrPre, io.s1_baseSlotMask, io.s1_predDir)
+  private val s1_effPredDir = (io.s1_predDir & io.s1_predConf) | (io.s1_baseDirMask & (~io.s1_predConf).asUInt)
+  private val s1_ghrPost    = mtageGhrShiftBlock(s1_ghrPre, io.s1_baseSlotMask, s1_effPredDir)
   private val s2_ghrPost = mtageGhrShiftBlock(s2_ghrPre, io.s2_slotMask, io.s2_dirMask)
   private val s3_ghrPost = mtageGhrShiftBlock(s3_ghrPre, io.s3_slotMask, io.s3_dirMask)
 
@@ -230,14 +231,14 @@ class SemantageS1MiniTage(implicit p: Parameters)
   s1_resMeta.hitT2    := s1_hitT2
   s1_resMeta.provider := io.s1_provider
   s1_resMeta.baseDir  := io.s1_baseDirMask
-  s1_resMeta.predDir  := io.s1_predDir
+  s1_resMeta.predDir  := s1_effPredDir
   s1_resMeta.entryT1  := s1_entryT1
   s1_resMeta.entryT2  := s1_entryT2
 
   private val s2_resMeta  = RegEnable(s1_resMeta, s1_fire)
   private val s3_resMeta  = RegEnable(s2_resMeta, s2_fire)
   private val s2_slotMask = RegEnable(io.s1_baseSlotMask, s1_fire)
-  private val s2_predDir  = RegEnable(io.s1_predDir, s1_fire)
+  private val s2_predDir  = RegEnable(s1_effPredDir, s1_fire)
 
   io.redirectMeta.ghrPre      := s3_ghrPre
   io.redirectMeta.slotMask    := RegEnable(Mux(io.s2_override, io.s2_slotMask, s2_slotMask), s2_fire)
